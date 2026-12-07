@@ -2,8 +2,8 @@
 """Horizon's roadmap: roadmap/roadmap.toml is the source, ROADMAP.md is generated from it.
 
     python3 tools/roadmap.py build              write ROADMAP.md and roadmap/roadmap.json
-    python3 tools/roadmap.py build --check      fail when either is out of date (CI)
-    python3 tools/roadmap.py check --offline    the file's own rules (CI)
+    python3 tools/roadmap.py build --check      fail when either is out of date (the Python tests do this)
+    python3 tools/roadmap.py check --offline    the file's own rules (the Python tests do this)
     python3 tools/roadmap.py check              the same, then GitHub: links resolve, no stale Now item
     python3 tools/roadmap.py sync [--dry-run]   items whose pull requests all merged become shipped,
                                                 with the release they went out in
@@ -56,7 +56,7 @@ LABEL_COLOURS = {"now": "5b3fd6", "next": "9a86ff", "later": "c5c7d1", "help-wan
 ITEM_KEYS = {"id", "title", "status", "area", "plain", "dev", "links", "focus", "ongoing", "shipped_in", "post",
              "announce", "owner", "issue"}
 
-ISSUE = re.compile(r"#(\d+)$")
+ISSUE = re.compile(r"[#!](\d+)$")
 ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*$")
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")  # a GitHub login
 # An item is the anchor playhorizon.dev/hub#<id>: it can't take the name of a tab, a section or a heading.
@@ -66,8 +66,11 @@ RESERVED_PREFIXES = ("h-", "tab-", "col-", "week-", "journal-")
 RELEASE = re.compile(r"(v\d[\w.]*|launcher@\d[\w.]*|launcher-v\d[\w.]*|website)$")
 MONTHS = ("January|February|March|April|June|July|August|September|October|November|December")
 # Kira's rule: no dates and no promises of when. "Coming soon" is the one allowed phrase.
+# May is left out of MONTHS because lowercase "may" is a verb ("it may land"); only a capitalised "May N"
+# is a date. The other alternatives stay case-insensitive, so the month-name alternatives match "march"
+# too and dated()'s casing check decides whether it is really a month or a verb.
 DATE = re.compile(
-    rf"\b(?:{MONTHS})\b|\bMay \d|(?<![#\w.])20\d\d(?!\w|\.\d)|\bQ[1-4]\b|\btomorrow\b|\btonight\b"
+    rf"\b(?:{MONTHS})\b|(?-i:\bMay \d)|(?<![#!\w.])20\d\d(?!\w|\.\d)|\bQ[1-4]\b|\btomorrow\b|\btonight\b"
     r"|\b(?:next|this) (?:week|month|year)\b|\bin \d+ (?:days?|weeks?|months?)\b|\bby the end of\b",
     re.IGNORECASE)
 MONTH_CASE = re.compile(rf"\b(?:{MONTHS})\b")
@@ -79,10 +82,11 @@ def load(path=SOURCE):
 
 
 def link_url(link):
-    """Where a link points: "#12" is an issue or a pull request (GitHub redirects one to the other)."""
+    """Where a link points: "#12" is an issue, "!12" a merge request."""
     match = ISSUE.match(link)
     if match:
-        return f"https://github.com/{REPO}/issues/{match[1]}"
+        kind = "merge_requests" if link[0] == "!" else "issues"
+        return f"https://gitlab.com/{REPO}/-/{kind}/{match[1]}"
     return link
 
 
@@ -194,8 +198,8 @@ def by_area(data, status):
 
 
 def linkify(text, links=()):
-    """Markdown links for the text's #N, and for the item's own paths and URLs where the text names them."""
-    text = re.sub(r"(?<![\w\[/])#(\d+)\b", lambda m: f"[#{m[1]}]({link_url('#' + m[1])})", text)
+    """Markdown links for the text's #N and !N, and for the item's own paths and URLs where the text names them."""
+    text = re.sub(r"(?<![\w\[/])([#!])(\d+)\b", lambda m: f"[{m[0]}]({link_url(m[0])})", text)
     for link in links:
         if not ISSUE.match(link):
             text = re.sub(rf"(?<![\w/\[])(?<!\]\(){re.escape(link)}(?![\w/])", f"[{link}]({link})", text, count=1)

@@ -8,7 +8,8 @@ impl Launcher {
     /// Whether the screen covers the window: no owner, and either Play was refused or the player
     /// hasn't read it yet. The data question comes first.
     pub(crate) fn asking_owner(&self) -> bool {
-        (self.owner_shown() == Some(false) || sign_in_preview())
+        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+            && (self.owner_shown() == Some(false) || sign_in_preview())
             && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
             && !self.asking_consent()
             && self.opening.is_none()
@@ -24,10 +25,15 @@ impl Launcher {
         }
     }
 
-    /// Opens the screen and starts the sign-in on it.
+    /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+    /// screen, or Microsoft still answering) is shown as it is, not started over.
     pub(crate) fn sign_in_to_play(&mut self) {
         self.owner_screen_open = true;
-        self.start_sign_in();
+        let under_way = self.sign_in.is_some()
+            && !matches!(self.sign_in_state, None | Some(SignInState::Done(_)));
+        if !under_way {
+            self.start_sign_in();
+        }
     }
 
     /// Closes it; it comes back with the next refused Play.
@@ -84,10 +90,6 @@ impl Launcher {
             .child(line(
                 "No Minecraft install needed: Horizon downloads it from Mojang for your account.",
                 n.ink_soft,
-            ))
-            .child(line(
-                "Your worlds, offline names and settings stay where they are.",
-                n.muted,
             ));
         let raised = || {
             div()
@@ -102,6 +104,8 @@ impl Launcher {
         body = match state {
             Shown::Code(uri, user_code) => {
                 let copy = user_code.to_string();
+                let (private_uri, link_uri, other_uri) =
+                    (uri.to_string(), uri.to_string(), uri.to_string());
                 body.child(
                     raised()
                         .flex()
@@ -143,6 +147,50 @@ impl Launcher {
                                         gpui::ClipboardItem::new_string(copy.clone()),
                                     )
                                 }),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(4.))
+                        .when(!microsoft::has_private_window(), |col| {
+                            col.child(shell::text(theme::night::CAPTION, shell::c(n.muted)).child(
+                                tr("Open this link in a private window to pick another account."),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(if microsoft::has_private_window() {
+                                    shell::action("owner-private", shell::Action::Quiet, &t)
+                                        .child(shell::label(tr("Open in private window")))
+                                        .on_click(move |_, _, cx| {
+                                            microsoft::open_private(&private_uri, cx)
+                                        })
+                                } else {
+                                    shell::action("owner-copy-link", shell::Action::Quiet, &t)
+                                        .child(shell::label(tr("Copy link")))
+                                        .on_click(move |_, _, cx| {
+                                            copy_to_clipboard(
+                                                cx,
+                                                gpui::ClipboardItem::new_string(link_uri.clone()),
+                                            )
+                                        })
+                                })
+                                .child(
+                                    shell::action("owner-other", shell::Action::Quiet, &t)
+                                        .child(shell::label(tr(
+                                            "Use a different Microsoft account",
+                                        )))
+                                        .on_click(move |_, _, cx| {
+                                            microsoft::use_different_account(&other_uri, cx)
+                                        }),
+                                ),
                         ),
                 )
             }
@@ -206,7 +254,7 @@ impl Launcher {
         .flex_col()
         .gap(px(8.))
         // A set width: text measured at it wraps where it is drawn.
-        .w(px(520.))
+        .w(px(560.))
         .max_w_full()
         .p(px(32.))
         .child(body)
@@ -256,7 +304,7 @@ impl Launcher {
             .flex()
             .flex_col()
             // A set width: text measured at it wraps where it is drawn.
-            .w(px(520.))
+            .w(px(560.))
             .max_w_full()
             .p(px(32.))
             .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child(tr("Microsoft account")))
@@ -281,14 +329,13 @@ impl Launcher {
                     )))
                     .child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(
                         "No Minecraft install needed: Horizon downloads it from Mojang for your account.",
-                    )))
-                    .child(ui::text(14., FontWeight::NORMAL, ink::QUIET).child(tr(
-                        "Your worlds, offline names and settings stay where they are.",
-                    ))),
+))),
             );
         card = match state {
             Shown::Code(uri, user_code) => {
                 let copy = user_code.to_string();
+                let (private_uri, link_uri, other_uri) =
+                    (uri.to_string(), uri.to_string(), uri.to_string());
                 card.child(
                     panel()
                         .flex()
@@ -321,6 +368,62 @@ impl Launcher {
                                 copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copy.clone()))
                             },
                         )),
+                )
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(4.))
+                        .when(!microsoft::has_private_window(), |col| {
+                            col.child(ui::text(13., FontWeight::NORMAL, ink::QUIET).child(tr(
+                                "Open this link in a private window to pick another account.",
+                            )))
+                        })
+                        .child(
+                            // Flush with the code's panel: the buttons share its width.
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(if microsoft::has_private_window() {
+                                    ui::quiet(
+                                        "owner-private",
+                                        tr("Open in private window"),
+                                        32.,
+                                        &t,
+                                    )
+                                    .flex_grow_1()
+                                    .on_click(
+                                        move |_, _, cx| microsoft::open_private(&private_uri, cx),
+                                    )
+                                } else {
+                                    ui::quiet("owner-copy-link", tr("Copy link"), 32., &t)
+                                        .flex_grow_1()
+                                        .on_click(move |_, _, cx| {
+                                            copy_to_clipboard(
+                                                cx,
+                                                gpui::ClipboardItem::new_string(link_uri.clone()),
+                                            )
+                                        })
+                                })
+                                .child(
+                                    ui::quiet(
+                                        "owner-other",
+                                        tr("Use a different Microsoft account"),
+                                        32.,
+                                        &t,
+                                    )
+                                    .flex_grow_1()
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            microsoft::use_different_account(&other_uri, cx)
+                                        },
+                                    ),
+                                ),
+                        ),
                 )
             }
             Shown::Starting(what) => card

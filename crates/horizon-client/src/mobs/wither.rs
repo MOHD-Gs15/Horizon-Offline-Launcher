@@ -1,9 +1,9 @@
 //! The wither (`WitherBoss`): eleven seconds of invulnerable charging that
 //! end in a blast, then flying after its target while three heads fire
-//! skulls, breaking blocks around it when hurt, immune to arrows and a
-//! player's wind charges below half health.
+//! skulls, breaking blocks around it when hurt, immune to arrows (tridents
+//! too) and a player's wind charges below half health.
 use super::{
-    DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Mob, MobEvent, MobWorld, Species, Who,
     anim::{Poses, State},
     control::MoveKind,
     goals::{
@@ -48,38 +48,33 @@ pub fn register(m: &mut Mob) {
     g.add(6, LookAtPlayer::new(8.0));
     g.add(7, RandomLookAround::default());
     m.ai.targets.add(1, HurtByTarget::new());
+    // `LIVING_ENTITY_SELECTOR`, on the mobs and on the player alike.
     m.ai.targets.add(
         2,
-        NearestTarget::new(Prey::Filter(|s| !undead(s.species)), false).interval(0),
+        NearestTarget::new(Prey::InLevel(|s, w| !friend(w.items, &s.kind.id)), false).interval(0),
     );
-    m.ai.targets
-        .add(2, NearestTarget::player(false).interval(0));
+    m.ai.targets.add(
+        2,
+        NearestTarget::player(false)
+            .interval(0)
+            .when(|_, w| !friend(w.items, PLAYER)),
+    );
 }
-/// `WitherBoss.hurtServer`: a wither takes nothing from a `#wither_friends`
-/// mob (the undead, other withers included) that is not a player.
-pub fn shielded_from(victim: Species, attacker: Species) -> bool {
-    victim == Species::Wither && undead(attacker)
+/// `EntityTypeTags.WITHER_FRIENDS` (vanilla's holds `#minecraft:undead`).
+const FRIENDS: &str = "minecraft:wither_friends";
+const PLAYER: &str = "minecraft:player";
+/// `Entity.is(EntityTypeTags.WITHER_FRIENDS)`: whether the entity type `id` is in the tag the
+/// level loaded, a world's data packs' over the game's own. No table, no friends.
+pub fn friend(items: Option<&crate::items::Items>, id: &str) -> bool {
+    items.is_some_and(|items| items.entity_type_in_tag(FRIENDS, id))
 }
-/// `#wither_friends`: the undead.
-fn undead(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Zombie
-            | Species::Husk
-            | Species::Drowned
-            | Species::ZombieVillager
-            | Species::Skeleton
-            | Species::Stray
-            | Species::Bogged
-            | Species::Parched
-            | Species::WitherSkeleton
-            | Species::ZombieHorse
-            | Species::SkeletonHorse
-            | Species::Phantom
-            | Species::ZombifiedPiglin
-            | Species::Zoglin
-            | Species::Wither
-    )
+/// `WitherBoss.hurtServer`: a wither takes nothing from another wither
+/// (`getEntity() instanceof WitherBoss`) nor from anything whose type is in
+/// `#wither_friends`, a player included when a data pack puts it there.
+/// `attacker` is the causing entity's type.
+pub fn shielded_from(items: Option<&crate::items::Items>, victim: Species, attacker: &str) -> bool {
+    victim == Species::Wither
+        && (attacker == super::species::vanilla_id(Species::Wither) || friend(items, attacker))
 }
 /// `WitherDoNothingGoal`: still while charging.
 #[derive(Clone, Debug)]
@@ -130,7 +125,8 @@ fn shoot(m: &mut Mob, head: usize, at: [f64; 3], dangerous: bool, events: &mut V
         Vec3::new(h[0], h[1], h[2]),
         Some(Who::Mob(m.id)),
         dir,
-    );
+    )
+    .shot_by(m.yaw, m.head_pitch);
     events.push(MobEvent::Projectile(p));
 }
 /// `WitherBoss.aiStep` before travel: climb above and close in on the
@@ -162,8 +158,7 @@ pub fn steer(m: &mut Mob) {
 fn target_pos(w: &MobWorld, id: i32) -> Option<([f64; 3], f64, bool)> {
     match id {
         -1 => w
-            .player
-            .as_ref()
+            .selected_player()
             .filter(|p| p.alive && !p.creative && !p.spectator)
             .map(|p| ([p.position.x, p.position.y, p.position.z], p.eye[1], true)),
         0 => None,
@@ -328,11 +323,13 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 charged: false,
                 name,
                 in_water: m.fluids.in_water,
+                kind: m.kind.id.clone(),
             });
             events.push(MobEvent::Explode(
                 [m.position.x, m.eye_y(), m.position.z],
                 7.0,
                 m.species(),
+                m.silent,
             ));
             // Global level event 1023.
             if !m.silent {
@@ -346,7 +343,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
         }
         m.extra.counter = left;
         if m.age.is_multiple_of(10) {
-            m.heal(10.0);
+            m.heal(w.loop_context, 10.0);
         }
         return;
     }
@@ -363,8 +360,12 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
             continue;
         }
         m.extra.ints[2 + k] = age + 10 + m.random.next_int_bound(10).unwrap_or(0);
-        m.extra.ints[4 + k] += 1;
-        if m.extra.ints[4 + k] > 16 {
+        // The idle volleys come only on Normal and Hard.
+        let idle_volleys = w.difficulty.base >= 2;
+        if idle_volleys {
+            m.extra.ints[4 + k] += 1;
+        }
+        if idle_volleys && m.extra.ints[4 + k] > 16 {
             // Mth.nextDouble(random, min, max) = nextDouble * (max - min) + min.
             let p = m.position;
             let r = &mut m.random;
@@ -403,22 +404,44 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 _ => m.extra.ints[k] = 0,
             }
         } else {
-            // A random living thing within 20 (8 up or down), no undead.
+            // A random living thing within 20 (8 up or down), none of its friends
+            // (`TARGETING_CONDITIONS`' `LIVING_ENTITY_SELECTOR`).
             let p = m.position;
-            let near = |q: Vec3| {
-                (q.x - p.x).abs() <= 20.0 && (q.y - p.y).abs() <= 8.0 && (q.z - p.z).abs() <= 20.0
+            // WitherBoss.TARGETING_CONDITIONS.forCombat().range(20):
+            // the bounding box is only a broad phase; the target must also
+            // be within the sphere `TargetingConditions.test` scales by its
+            // `getVisibilityPercent` (sneaking, invisibility by armour cover),
+            // never under 2 blocks.
+            let near = |q: Vec3, reach_sqr: f64| {
+                let (dx, dy, dz) = (q.x - p.x, q.y - p.y, q.z - p.z);
+                dx * dx + dy * dy + dz * dz <= reach_sqr
+                    && dx.abs() <= 20.0
+                    && dy.abs() <= 8.0
+                    && dz.abs() <= 20.0
             };
             let mut found: Vec<i32> = w
                 .others
                 .iter()
-                .filter(|s| s.alive && s.id != m.id && !undead(s.species) && near(s.position))
+                .filter(|s| {
+                    s.alive
+                        && s.id != m.id
+                        && !friend(w.items, &s.kind.id)
+                        && near(s.position, w.reach_sqr(s.id, m, 20.0))
+                        && m.sees(w, Who::Mob(s.id))
+                })
                 .map(|s| s.id as i32)
                 .collect();
-            if let Some(pl) = &w.player
+            if let Some(pl) = w.selected_player()
+                && !friend(w.items, PLAYER)
                 && pl.alive
                 && !pl.creative
                 && !pl.spectator
-                && near(pl.position)
+                && near(pl.position, {
+                    let visibility =
+                        w.player_visibility(pl, m.id, pl.visibility_percent(Species::Wither));
+                    (20.0 * visibility).max(2.0).powi(2)
+                })
+                && m.sees(w, Who::Player)
             {
                 found.push(-1);
             }
@@ -430,7 +453,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
     }
     if m.extra.counter2 > 0 {
         m.extra.counter2 -= 1;
-        if m.extra.counter2 == 0 && w.mob_griefing {
+        if m.extra.counter2 == 0 && w.can_grief(m.id) {
             let width = (m.width() / 2.0 + 1.0).floor() as i32;
             let height = m.height().floor() as i32;
             let b = [
@@ -447,10 +470,16 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                             .block_tags
                             .get("minecraft:wither_immune")
                             .is_some_and(|t| t.contains(name));
-                        if name != "minecraft:air" && !name.ends_with("_air") && !immune {
+                        // WitherBoss.canDestroy, or what the block's parts answer.
+                        if name != "minecraft:air"
+                            && !name.ends_with("_air")
+                            && w.can_entity_destroy(m.id, [x, y, z], !immune)
+                        {
                             events.push(MobEvent::BreakBlock {
                                 pos: [x, y, z],
                                 drop: true,
+                                by: Some(m.id),
+                                breaker: None,
                             });
                             // destroyBlock is true when setBlock changed the
                             // cell: a liquid is already its fluid's block.
@@ -461,30 +490,37 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 }
             }
             if destroyed {
-                // Level event 1022.
+                // Level event 1022, once the game has broken a block.
+                let start = events.len();
                 events.push(MobEvent::LevelEventSound {
                     sound: "entity.wither.break_block",
                     at: [m.position.x, m.position.y, m.position.z],
                     volume: 1.0,
                     spread: 0.0,
                 });
+                super::after_break(events, w.asks_living_destroy_block, m.id, start);
             }
         }
     }
     if m.age.is_multiple_of(20) {
-        m.heal(1.0);
+        m.heal(w.loop_context, 1.0);
     }
 }
-/// `WitherBoss.hurtServer` filter: not while charging, no arrows once
-/// powered, nothing from the undead.
-pub fn accepts(m: &mut Mob, kind: DamageKind, attacker: Option<Who>, others_undead: bool) -> bool {
-    if m.extra.counter > 0 && !kind.bypasses_invulnerability() {
+/// `WitherBoss.hurtServer` filter: not while charging, no direct AbstractArrow
+/// (including ThrownTrident) once powered, nothing from the undead.
+pub fn accepts(
+    m: &mut Mob,
+    source: &super::Damage,
+    attack: &crate::health::Attack,
+    others_undead: bool,
+) -> bool {
+    if m.extra.counter > 0 && !source.kind.bypasses_invulnerability() {
         return false;
     }
-    if powered(m) && kind == DamageKind::Arrow {
+    if powered(m) && attack.direct_is_arrow(source) {
         return false;
     }
-    if others_undead || matches!(attacker, Some(Who::Mob(id)) if id == m.id) {
+    if others_undead || matches!(source.attacker, Some(Who::Mob(id)) if id == m.id) {
         return false;
     }
     if m.extra.counter2 <= 0 {
@@ -543,6 +579,212 @@ pub fn scale(m: &Mob, alpha: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `TargetingConditions.test` scales a side head's 20-block range by the
+    /// player's `getVisibilityPercent`: a sneaking player is found within 16
+    /// blocks, an invisible one with no armour only within the 2-block floor.
+    #[test]
+    #[ignore = "daily"]
+    fn side_heads_find_a_hidden_player_from_less_far() {
+        use crate::mobs::world::{test_player, with_test_world};
+        let targets = |distance: f64, sneaking: bool, invisible: bool| {
+            let mut found = None;
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                let mut player = test_player(Vec3::new(0.5 + distance, 64.0, 0.5));
+                player.sneaking = sneaking;
+                player.invisible = invisible;
+                w.player = Some(player);
+                let kind = std::sync::Arc::new(types.types["minecraft:wither"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.extra.counter = 0;
+                custom_server_ai_step(&mut m, &w, &mut Vec::new());
+                found = Some(m.extra.ints[0] == -1);
+            });
+            found
+        };
+        // No prepared data: the world did not run, as other mob tests skip.
+        let Some(plain) = targets(18.0, false, false) else {
+            return;
+        };
+        assert!(plain, "a plain player 18 blocks away is a target");
+        assert_eq!(targets(18.0, true, false), Some(false), "20 x 0.8 = 16");
+        assert_eq!(targets(15.0, true, false), Some(true), "within 16");
+        assert_eq!(targets(8.0, false, true), Some(false), "20 x 0.07 < 2");
+        assert_eq!(targets(1.5, false, true), Some(true), "the 2-block floor");
+    }
+    /// The break sound waits for the game's verdict only when a listener can
+    /// cancel the break: an installed mod that does not listen leaves it plain.
+    #[test]
+    #[ignore = "daily"]
+    fn break_sound_defers_only_for_a_destroy_listener() {
+        use std::sync::Arc;
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            world
+                .set(0, 64, 0, registry.default_state("minecraft:stone").unwrap())
+                .unwrap();
+        };
+        assert!(super::super::world::with_built_test_world(
+            &[],
+            build,
+            |world, types| {
+                let kind = Arc::new(types.types.get("minecraft:wither").unwrap().clone());
+                let mut world = world.clone();
+                for asks in [false, true] {
+                    world.asks_living_destroy_block = asks;
+                    let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    m.extra.counter = 0;
+                    m.extra.counter2 = 1;
+                    let mut events = Vec::new();
+                    custom_server_ai_step(&mut m, &world, &mut events);
+                    assert!(events.iter().any(|e| matches!(
+                        e,
+                        MobEvent::BreakBlock {
+                            pos: [0, 64, 0],
+                            ..
+                        }
+                    )));
+                    let plain = events.iter().any(|e| {
+                        matches!(
+                            e,
+                            MobEvent::LevelEventSound {
+                                sound: "entity.wither.break_block",
+                                ..
+                            }
+                        )
+                    });
+                    let deferred = events.iter().any(|e| matches!(
+                        e,
+                        MobEvent::IfBroke { mob: 1, effects, .. }
+                            if matches!(effects.as_slice(), [MobEvent::LevelEventSound { sound: "entity.wither.break_block", .. }])
+                    ));
+                    assert_eq!((plain, deferred), (!asks, asks), "asks: {asks}");
+                }
+            }
+        ));
+    }
+    /// `canEntityDestroy` in the wither's block break: a part's no keeps stone,
+    /// its yes breaks bedrock (`#wither_immune`), an unanswered block keeps
+    /// vanilla's rule, and with griefing off nothing breaks whatever it says.
+    #[test]
+    #[ignore = "daily"]
+    fn the_wither_breaks_what_block_parts_allow() {
+        use std::sync::Arc;
+        struct Parts;
+        impl crate::mobs::MobHooks for Parts {
+            fn enderman_anger_suppressed(&self, _: u32, _: &crate::mobs::PlayerView) -> bool {
+                false
+            }
+            fn can_grief(&self, _: u32, rule: bool) -> bool {
+                rule
+            }
+            fn grief_hooked(&self) -> bool {
+                false
+            }
+            fn living_visibility(
+                &self,
+                _: &crate::mobs::PlayerView,
+                _: u32,
+                visibility: f64,
+            ) -> f64 {
+                visibility
+            }
+            fn can_entity_destroy(&self, _: u32, pos: [i32; 3], vanilla: bool) -> bool {
+                match pos {
+                    [0, 64, 0] => false,
+                    [1, 64, 0] => true,
+                    _ => vanilla,
+                }
+            }
+        }
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            for (pos, name) in [
+                ([0, 64, 0], "minecraft:stone"),
+                ([1, 64, 0], "minecraft:bedrock"),
+                ([0, 65, 0], "minecraft:dirt"),
+            ] {
+                let state = registry.default_state(name).unwrap();
+                world.set(pos[0], pos[1], pos[2], state).unwrap();
+            }
+        };
+        assert!(super::super::world::with_built_test_world(
+            &[],
+            build,
+            |world, types| {
+                let kind = Arc::new(types.types.get("minecraft:wither").unwrap().clone());
+                let broken = |world: &MobWorld| {
+                    let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    m.extra.counter = 0;
+                    m.extra.counter2 = 1;
+                    let mut events = Vec::new();
+                    custom_server_ai_step(&mut m, world, &mut events);
+                    let mut at: Vec<[i32; 3]> = events
+                        .iter()
+                        .filter_map(|e| match e {
+                            MobEvent::BreakBlock { pos, .. } => Some(*pos),
+                            _ => None,
+                        })
+                        .collect();
+                    at.sort();
+                    at
+                };
+                let mut world = world.clone();
+                world.mob_hooks = Some(&Parts);
+                assert_eq!(broken(&world), [[0, 65, 0], [1, 64, 0]]);
+                world.mob_griefing = false;
+                assert!(broken(&world).is_empty());
+            }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod upstream_sync_tests {
+    use super::*;
+    /// `WitherBoss.customServerAiStep` counts the side heads' idle updates
+    /// only on Normal and Hard: on Easy a wither with nothing to aim at fired
+    /// the random blue skulls all the same (#8840).
+    #[test]
+    #[ignore = "daily"]
+    fn idle_blue_skull_volleys_come_only_on_normal_and_hard() {
+        use crate::mobs::spawning::LocalDifficulty;
+        use std::sync::Arc;
+        let mut volleys = Vec::new();
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            for base in [1, 2, 3] {
+                let mut world = w.clone();
+                world.difficulty = LocalDifficulty::new(base, 0, 0, 0.0);
+                let kind = Arc::new(types.types["minecraft:wither"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                let mut events = Vec::new();
+                for age in 0..600 {
+                    m.age = age;
+                    custom_server_ai_step(&mut m, &world, &mut events);
+                }
+                volleys.push(
+                    events
+                        .iter()
+                        .filter(|e| {
+                            matches!(e, MobEvent::Projectile(p)
+                                if p.kind == ProjectileKind::WitherSkull { dangerous: true })
+                        })
+                        .count(),
+                );
+            }
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(volleys[0], 0, "easy");
+        assert!(volleys[1] > 0 && volleys[2] > 0, "{volleys:?}");
+    }
     #[test]
     fn head_rotlerp_keeps_negative_angles_unwrapped() {
         assert_eq!(head_rotlerp(-5.0, -20.0, 40.0), -20.0);
@@ -564,20 +806,57 @@ mod tests {
         }
         assert_eq!((yaw, pitch), (-100.0, -80.0));
     }
+    /// The loaded tables with `#minecraft:wither_friends` holding `members`, as a data pack's
+    /// `tags/entity_type/wither_friends.json` with `replace` leaves it.
+    fn friends_are(items: &crate::items::Items, members: &[&str]) -> crate::items::Items {
+        let mut items = items.clone();
+        let tags = std::sync::Arc::make_mut(&mut items.entity_type_tags);
+        tags.insert(
+            FRIENDS.into(),
+            members.iter().map(|id| (*id).to_owned()).collect(),
+        );
+        items
+    }
+    /// `WitherBoss.hurtServer` reads `#wither_friends`, so a data pack decides whose hits
+    /// a wither ignores; another wither's always (`instanceof WitherBoss`), and a player's
+    /// only when the tag names `minecraft:player`.
     #[test]
-    fn wither_ignores_wither_friends_only() {
-        assert!(shielded_from(Species::Wither, Species::Wither));
-        assert!(shielded_from(Species::Wither, Species::Skeleton));
-        assert!(!shielded_from(Species::Wither, Species::Creeper));
-        assert!(!shielded_from(Species::Zombie, Species::Wither));
+    fn wither_ignores_the_loaded_wither_friends() {
+        let undead = friends_are(
+            &crate::items::Items::empty(),
+            &["minecraft:skeleton", "minecraft:zombie", "minecraft:wither"],
+        );
+        let undead = Some(&undead);
+        assert!(shielded_from(undead, Species::Wither, "minecraft:wither"));
+        assert!(shielded_from(undead, Species::Wither, "minecraft:skeleton"));
+        assert!(!shielded_from(undead, Species::Wither, "minecraft:creeper"));
+        assert!(!shielded_from(undead, Species::Wither, "minecraft:player"));
+        assert!(!shielded_from(undead, Species::Zombie, "minecraft:wither"));
+        let golems = friends_are(
+            &crate::items::Items::empty(),
+            &["minecraft:iron_golem", "minecraft:player"],
+        );
+        let golems = Some(&golems);
+        assert!(shielded_from(
+            golems,
+            Species::Wither,
+            "minecraft:iron_golem"
+        ));
+        assert!(shielded_from(golems, Species::Wither, "minecraft:player"));
+        assert!(!shielded_from(
+            golems,
+            Species::Wither,
+            "minecraft:skeleton"
+        ));
+        assert!(shielded_from(golems, Species::Wither, "minecraft:wither"));
     }
     /// `WitherBoss.hurtServer` tests `instanceof WindCharge`: a powered wither
     /// took a point of damage from every charge (#8779), and a breeze's charge,
     /// a sibling class, has to keep hurting it.
     #[test]
     fn only_a_powered_withers_armor_refuses_a_wind_charge() {
-        use crate::mobs::Damage;
         use crate::mobs::sensor_scan_tests::kind;
+        use crate::mobs::{Damage, DamageKind};
         use std::sync::Arc;
         let mob = |species, health: f32| {
             let mut kind = kind();
@@ -597,13 +876,26 @@ mod tests {
         assert!(!armor_refuses(&mob(Species::Zombie, 150.0), &charge));
 
         // What `wind_charge_damage` lets through still lands on the armor...
+        let mut test_level = crate::health::TestLevel::new(0);
         let mut m = mob(Species::Wither, 150.0);
-        assert!(m.damage(1.0, Damage::of(DamageKind::Thrown)));
+        assert!(m.damage(&mut test_level.level(), 1.0, Damage::of(DamageKind::Thrown)));
         assert!(m.health < 150.0);
-        // ...and arrows stay refused by the damage filter.
-        let mut m = mob(Species::Wither, 150.0);
-        assert!(!m.damage(1.0, Damage::of(DamageKind::Arrow)));
-        assert_eq!(m.health, 150.0);
+        // ...and arrows stay refused by the damage filter, a thrown trident
+        // too (`AbstractArrow`).
+        let attack = crate::health::Attack {
+            projectile: Some(2),
+            projectile_is_arrow: true,
+            ..Default::default()
+        };
+        for kind in [DamageKind::Arrow, DamageKind::Trident] {
+            let mut m = mob(Species::Wither, 150.0);
+            assert!(!m.damage(
+                &mut test_level.level().attacked_by(&attack),
+                1.0,
+                Damage::of(kind),
+            ));
+            assert_eq!(m.health, 150.0);
+        }
     }
     /// A spawning wither rolled the three particles of `aiStep`'s
     /// `getInvulnerableTicks() > 0` block and dropped them on the floor: the
@@ -753,5 +1045,153 @@ mod tests {
             effect.len(),
             rolls.iter().filter(|roll| **roll == 0).count()
         );
+    }
+    /// `WitherBoss.customServerAiStep` finds its side heads' targets with
+    /// `TARGETING_CONDITIONS`, whose `TargetingConditions` checks line of
+    /// sight. A cow behind a wall is not picked.
+    #[test]
+    #[ignore = "daily"]
+    fn a_withers_side_head_does_not_pick_through_a_wall() {
+        use crate::mobs::world::with_built_test_world;
+        use crate::mobs::{Mob, Species, sensor_scan_tests::kind};
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+        let run = |wall: bool| -> Option<bool> {
+            let mut found = None;
+            if !with_built_test_world(
+                &[],
+                move |world, registry| {
+                    for (cx, cz) in [
+                        (-1, -1),
+                        (-1, 0),
+                        (-1, 1),
+                        (0, -1),
+                        (0, 0),
+                        (0, 1),
+                        (1, -1),
+                        (1, 0),
+                        (1, 1),
+                    ] {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    for x in -8..17 {
+                        for z in -8..9 {
+                            world.set(x, 64, z, stone).unwrap();
+                        }
+                    }
+                    if wall {
+                        for x in 3..5 {
+                            for y in 65..68 {
+                                for z in -3..4 {
+                                    world.set(x, y, z, stone).unwrap();
+                                }
+                            }
+                        }
+                    }
+                },
+                |w, _| {
+                    let mut wither_kind = (*kind()).clone();
+                    wither_kind.species = Species::Wither;
+                    let mut wither =
+                        Mob::new(1, Arc::new(wither_kind), Vec3::new(0.5, 65.0, 0.5), 0.0);
+                    let mut cow_kind = (*kind()).clone();
+                    cow_kind.species = Species::Cow;
+                    let cow = Mob::new(2, Arc::new(cow_kind), Vec3::new(5.5, 65.0, 0.5), 0.0);
+                    let seen = [cow.seen(None, &crate::items::Items::empty())];
+                    let world = crate::mobs::MobWorld {
+                        others: &seen,
+                        ..w.clone()
+                    };
+                    let mut events = Vec::new();
+                    custom_server_ai_step(&mut wither, &world, &mut events);
+                    found = Some(wither.extra.ints[0] != 0);
+                },
+            ) {
+                return None;
+            }
+            found
+        };
+        let (Some(open), Some(walled)) = (run(false), run(true)) else {
+            return;
+        };
+        assert!(open, "the sighted cow is picked");
+        assert!(!walled, "the cow behind the wall is not picked");
+    }
+    /// `LIVING_ENTITY_SELECTOR` skips what `#wither_friends` holds in the loaded tags: the
+    /// undead with the game's own, an iron golem once a data pack names only it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_withers_side_head_spares_the_loaded_wither_friends() {
+        use crate::mobs::world::with_built_test_world;
+        use crate::mobs::{Mob, Species, sensor_scan_tests::kind};
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+        let mob = |id: u32, type_id: &str, species: Species| {
+            let mut k = (*kind()).clone();
+            k.id = type_id.into();
+            k.species = species;
+            Mob::new(id, Arc::new(k), Vec3::new(5.5, 65.0, 0.5), 0.0)
+        };
+        // The side head's pick, each candidate alone in front of it.
+        let picks = |pack: Option<&[&str]>, type_id: &'static str, species: Species| {
+            let mut picked = None;
+            let ran = with_built_test_world(
+                &[],
+                |world, registry| {
+                    for cx in -1..=1 {
+                        for cz in -1..=1 {
+                            world
+                                .chunks
+                                .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                        }
+                    }
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    for x in -8..17 {
+                        for z in -8..9 {
+                            world.set(x, 64, z, stone).unwrap();
+                        }
+                    }
+                },
+                |w, _| {
+                    let loaded = w.items.expect("the test world's item tables");
+                    let items = pack.map(|members| friends_are(loaded, members));
+                    let candidate = mob(2, type_id, species);
+                    let seen = [candidate.seen(None, &crate::items::Items::empty())];
+                    let world = crate::mobs::MobWorld {
+                        others: &seen,
+                        items: Some(items.as_ref().unwrap_or(loaded)),
+                        ..w.clone()
+                    };
+                    let mut wither = mob(1, "minecraft:wither", Species::Wither);
+                    wither.position = Vec3::new(0.5, 65.0, 0.5);
+                    custom_server_ai_step(&mut wither, &world, &mut Vec::new());
+                    picked = Some(wither.extra.ints[0] != 0);
+                },
+            );
+            ran.then_some(picked).flatten()
+        };
+        let vanilla = (
+            picks(None, "minecraft:zombie", Species::Zombie),
+            picks(None, "minecraft:iron_golem", Species::IronGolem),
+        );
+        let golems: &[&str] = &["minecraft:iron_golem"];
+        let pack = (
+            picks(Some(golems), "minecraft:zombie", Species::Zombie),
+            picks(Some(golems), "minecraft:iron_golem", Species::IronGolem),
+        );
+        let ((Some(zombie), Some(golem)), (Some(pack_zombie), Some(pack_golem))) = (vanilla, pack)
+        else {
+            return;
+        };
+        assert!(!zombie, "the game's own tag spares a zombie");
+        assert!(golem, "and targets an iron golem");
+        assert!(
+            pack_zombie,
+            "a pack's tag without the undead targets a zombie"
+        );
+        assert!(!pack_golem, "and spares the iron golem it names");
     }
 }

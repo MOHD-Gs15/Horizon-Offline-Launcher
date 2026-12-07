@@ -1,27 +1,39 @@
 //! Settings' Account card in the glass look, as the mockup's: who plays now (a big head, the
 //! name, how), the offline names as chips with a field to add one, and the Microsoft card
-//! beside them with its white Sign in with Microsoft button.
+//! beside it with its white Sign in with Microsoft button.
 //!
 //! Not in the mockup, kept in its patterns: the Microsoft accounts already signed in (in the
-//! Microsoft card, with Play as, Refresh and Sign out), the name the game made up (a chip with
-//! New name), each offline name's skin (a pencil in its chip) and the skin panel, the sign-in's
-//! code, progress and problems.
+//! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
+//!
+//! This fork restored the offline names: upstream's December redesign dropped them, and the
+//! offline launcher is built on them (skins, the game's own name, quick switching).
 
 use super::*;
 use crate::glass_ui::{self as ui, white, Tone};
 use crate::servers_page::Field;
-use account::Player;
 use horizon_theme::glass::{fill, ink, radius};
+use horizon_launcher::account::Player;
 
 impl Launcher {
-    pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
+        let wide = self.window_width >= crate::glass_home::WIDE;
         let left = self.glass_who_plays(cx);
         let right = self.glass_microsoft_card(cx);
-        div()
-            .flex()
-            .gap(px(8.))
-            .child(left.flex_1().min_w_0().p(px(20.)))
-            .child(right.flex_none().w(px(360.)))
+        if wide {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .child(left.flex_1().min_w(px(280.)).p(px(20.)))
+                .child(right.flex_none().w(px(360.)))
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(left.w_full().min_w_0().p(px(20.)))
+                .child(right.w_full())
+        }
     }
 
     /// The player now, the offline names and the field to add one.
@@ -322,6 +334,8 @@ impl Launcher {
             .flex_col()
             .rounded(px(16.))
             .bg(white(0.045))
+            .border_1()
+            .border_color(white(ui::edge::REST))
             .p(px(24.))
             .when(has_accounts, |d| {
                 d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))

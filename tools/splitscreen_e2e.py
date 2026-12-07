@@ -8,7 +8,7 @@
 
 How it works
 - `Game(players)` launches P1's game through horizon-ctl (`target/fast/horizon-ctl`, built with
-  `cargo build --profile fast -p horizon-client`) with `HORIZON_SPLIT=players`: the game adds the
+  `cargo build --profile fast -p horizon-game`) with `HORIZON_SPLIT=players`: the game adds the
   others itself, as P2, P3...
 - Every player has its own control socket (`c.sock`, `c.sock2`...). `g.ctl(n, words...)` sends one
   horizon-ctl command to player n (docs/horizon-ctl-commands.md).
@@ -48,9 +48,12 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 CTL = lab.cargo_target() / ('fast/horizon-ctl' + ('.exe' if os.name == 'nt' else ''))
-RESOURCES = ROOT / '.local/horizon-client/26.3'
+RESOURCES = lab.RESOURCES
 # Logical; the views are checked as fractions of what P1 gets alone, so any scale works.
 WIDTH, HEIGHT = 1000, 600
+# Where `scenario_keyboard_after_leave` looks for the keyboard's letters, from the top middle.
+KEYBOARD_ROWS, KEYBOARD_REACH = 280, 290
+KEYBOARD_LETTER_LEVEL, KEYBOARD_MIN_LETTERS = 200, 200
 VERBOSE = False
 
 failures = []
@@ -244,6 +247,31 @@ def scenario_four():
         g.quit()
 
 
+def scenario_guide():
+    print('guide: the gameplay guide fits every split view, overlapping nothing of its own')
+    for players in (2, 3, 4):
+        g = Game(players, args=('--offscreen',))
+        try:
+            for n in range(1, players + 1):
+                g.ctl(n, 'pad', 'rb', 'tap')
+                g.ctl(n, 'turn', '0', '30', '--over', '0.2')
+            time.sleep(1.5)
+            for n in range(1, players + 1):
+                shown = g.ctl(n, 'pad', 'status')['guide']
+                w, h = shown['view']
+                rects = [r['rect'] for side in ('left', 'right') for r in shown[side]]
+                check(f'{players} players: P{n} has rows', bool(rects), True)
+                inside = all(x >= 0 and y >= 0 and x + rw <= w and y + rh <= h for x, y, rw, rh in rects)
+                check(f'{players} players: P{n} inside its view', inside, True)
+                apart = all(a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
+                            for i, a in enumerate(rects) for b in rects[i + 1:])
+                check(f'{players} players: P{n} rows apart', apart, True)
+                if os.environ.get('GUIDE_SHOTS'):
+                    g.ctl(n, 'screenshot', str(Path(os.environ['GUIDE_SHOTS']) / f'guide-{players}-P{n}.png'))
+        finally:
+            g.quit()
+
+
 def scenario_alone():
     print('alone: watching the controllers, nobody joins, P1 plays as without splitscreen')
     g = Game(1)
@@ -375,7 +403,7 @@ def scenario_controller_profiles():
         g.wait(lambda: any('Editing:' in l and 'P1' in l for l in labels(1)), 'P1 named on its screen')
         g.ctl(1, 'click-button', 'Device')
         g.wait(lambda: any(l.startswith('Vibration') for l in labels(1)), 'P1\'s Device page')
-        check('P1 keeps its own', next(l for l in labels(1) if l.startswith('Vibration')).endswith('ON'), True)
+        check('P1 keeps its own', next(l for l in labels(1) if l.startswith('Vibration')).endswith(': On'), True)
     finally:
         g.quit()
 
@@ -464,7 +492,7 @@ def scenario_setup():
     def labels():
         return [w.get('label', '') for w in g.ctl(1, 'ui')['widgets']]
     def enabled(label):
-        return next(w['enabled'] for w in g.ctl(1, 'ui')['widgets'] if w['label'] == label)
+        return next(w['enabled'] for w in g.ctl(1, 'ui')['widgets'] if w.get('label') == label)
     def page():
         g.ctl(1, 'options', 'horizon')
         g.press(1, 'Splitscreen...')
@@ -653,6 +681,36 @@ def scenario_live():
         check('on again: P1 still renders the whole window', tuple(status['renderer']['size']),
               (2 * half[0], half[1]))
         check('on again: frames keep coming', status['fps'] > 10, True)
+    finally:
+        g.quit()
+
+
+def scenario_keyboard_after_leave():
+    print('keyboard: the on-screen keyboard keeps its letters when the renderer changes')
+    from pad_menu_e2e import png_rows
+
+    def letters(g, tag):
+        """Near-white pixels in the keyboard, at the top of P1's view over chat: its letters."""
+        path = g.home / f'keyboard-{tag}.png'
+        g.ctl(1, 'screenshot', str(path))
+        rows, width, channels = png_rows(path)
+        middle = width // 2
+        return sum(all(v > KEYBOARD_LETTER_LEVEL for v in row[x * channels:x * channels + 3])
+                   for row in rows[:KEYBOARD_ROWS] for x in range(middle - KEYBOARD_REACH, middle + KEYBOARD_REACH))
+
+    g = Game(2, saved_split=True)
+    try:
+        g.ctl(1, 'pad', 'south', 'tap')
+        g.ctl(1, 'key', 't', 'tap')
+        g.wait(lambda: g.ctl(1, 'pad', 'status')['menu']['keyboard'], "P1's keyboard", seconds=10)
+        time.sleep(1)
+        before = letters(g, 'before')
+        check('the keyboard has letters', before > KEYBOARD_MIN_LETTERS, True)
+        g.ctl(2, 'quit')
+        g.wait(lambda: not g.alive(2), 'P2 gone', seconds=15)
+        g.wait(lambda: g.ctl(1, 'pad', 'status')['menu']['keyboard'], "P1's keyboard still up", seconds=10)
+        time.sleep(1)
+        check('alone on a new renderer, it still has them', letters(g, 'after') > KEYBOARD_MIN_LETTERS, True)
     finally:
         g.quit()
 
@@ -1386,6 +1444,7 @@ def scenario_custom_skin():
 
 SCENARIOS = {
     'alone': scenario_alone,
+    'guide': scenario_guide,
     'join': scenario_join,
     'controller_profiles': scenario_controller_profiles,
     'custom_skin': scenario_custom_skin,
@@ -1401,6 +1460,7 @@ SCENARIOS = {
     'controls': scenario_controls,
     'three': scenario_three,
     'live': scenario_live,
+    'keyboard_after_leave': scenario_keyboard_after_leave,
     'pause': scenario_pause,
     'profile_availability': scenario_profile_availability,
     'gui_scales': scenario_gui_scales,
@@ -1431,7 +1491,7 @@ def main():
     VERBOSE = args.verbose
     sys.stdout.reconfigure(line_buffering=True)
     if not CTL.exists():
-        sys.exit(f'{CTL} is missing: cargo build --profile fast -p horizon-client')
+        sys.exit(f'{CTL} is missing: cargo build --profile fast -p horizon-game')
     if not (RESOURCES / 'assets').exists():
         sys.exit(f'no prepared resources in {RESOURCES}')
     for name in args.only or [n for n in SCENARIOS if n != 'native_pointer']:

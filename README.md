@@ -16,7 +16,7 @@
   <a href="https://github.com/MOHD-Gs15/Horizon-Offline-Launcher/actions/workflows/launcher.yml"><img src="https://github.com/MOHD-Gs15/Horizon-Offline-Launcher/actions/workflows/launcher.yml/badge.svg" alt="Build"></a>
   <img src="https://img.shields.io/badge/Minecraft-Java%2026.3-5D9C3F" alt="Minecraft Java 26.3">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2A2470" alt="Windows, Linux, macOS">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3B2F7E" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--3.0--or--later-3B2F7E" alt="LGPL-3.0-or-later"></a>
 </p>
 
 <p align="center">
@@ -141,7 +141,7 @@ The launcher's changes: `launcher/src/account.rs` (signing in is no longer requi
 
 ## Credits and license
 
-The game and nearly all of the code are [Horizon](https://github.com/horizon-rust/horizon), by Ludovic Marie and the Horizon contributors. MIT license, see [LICENSE](LICENSE). The game's full documentation: [playhorizon.dev/docs](https://playhorizon.dev/docs/).
+The game and nearly all of the code are [Horizon](https://github.com/horizon-rust/horizon), by Ludovic Marie and the Horizon contributors, licensed LGPL-3.0-or-later since December 2026 (see [LICENSE](LICENSE); the fork's changes follow the same license). The game's full documentation: [playhorizon.dev/docs](https://playhorizon.dev/docs/).
 
 ---
 
@@ -275,4 +275,4 @@ GitHub Actions собирает Windows, Linux и macOS (Apple Silicon и Intel)
 
 ### Благодарности и лицензия
 
-Игра и почти весь код — [Horizon](https://github.com/horizon-rust/horizon) от Ludovic Marie и участников проекта. Лицензия MIT, см. [LICENSE](LICENSE). Подробная документация по игре: [playhorizon.dev/docs](https://playhorizon.dev/docs/).
+Игра и почти весь код — [Horizon](https://github.com/horizon-rust/horizon) от Ludovic Marie и участников проекта. С декабря 2026 года лицензия LGPL-3.0-or-later, см. [LICENSE](LICENSE); изменения форка — под той же лицензией. Подробная документация по игре: [playhorizon.dev/docs](https://playhorizon.dev/docs/).

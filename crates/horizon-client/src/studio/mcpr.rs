@@ -4,22 +4,40 @@
 //! - `metaData.json`: metadata about the recording session (version, duration, player UUIDs, etc.)
 //! - `recording.tmcpr`: binary stream of chronological timestamped network packets:
 //!   `[timestamp_ms: u32 big-endian][packet_length: u32 big-endian][packet_data: VarInt(packet_id) + payload]`
-//! - Optional `markers.json`: timeline markers/chapters.
+//! - Optional `recording.tmcpr.crc32`: CRC32 of the packet stream.
+//! - Optional `markers.json`: the timeline's markers, in ReplayMod's format.
+//! - Optional `horizon/mod-data/<package id>.bin`: one opaque entry per mod.
+//!   A legacy `camera.json` is an alias for `replay_studio`'s entry.
 
+use crate::file_id::{FileIdentity, reparse_point};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use horizon_protocol::buf::{Reader, write_varint};
+use mod_api::REPLAY_EDIT_MAX_BYTES;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 /// The most `metaData.json` may inflate to: real files are a few hundred bytes.
 const MAX_METADATA_BYTES: u64 = 1 << 20;
-/// The most `recording.tmcpr` may inflate to. The reader keeps the stream in
-/// memory, so a hostile archive (deflate reaches about 1000:1) must not be able
-/// to ask for more than this.
+/// The most `recording.tmcpr` may inflate to. The reader streams to disk, but
+/// still caps archive expansion to protect disk space from hostile archives.
 const MAX_STREAM_BYTES: u64 = 1 << 30;
+/// A validated stream plus room for compression overhead and other entries.
+/// Editing bigger ZIPs is refused; ordinary playback doesn't need to copy them.
+const MAX_ARCHIVE_EDIT_BYTES: u64 = MAX_STREAM_BYTES + (64 << 20);
+const MAX_EDIT_ENTRY_COMPRESSED_BYTES: u64 = REPLAY_EDIT_MAX_BYTES as u64 + (64 << 10);
+const MARKERS_ENTRY: &str = "markers.json";
+const LEGACY_STUDIO_ENTRY: &str = "camera.json";
+/// The package id of the editor whose data was previously written as `camera.json`.
+pub const REPLAY_STUDIO_OWNER: &str = "replay_studio";
+/// Keep one seek anchor for every group of this many packets.
+const STREAM_INDEX_STRIDE: usize = 1024;
 /// How much recording time a stream and its metadata may hold in memory before
 /// both reach disk. A crash costs at most this many milliseconds of packets.
 const FLUSH_INTERVAL_MS: u32 = 1_000;
@@ -88,16 +106,7 @@ impl Metadata {
     }
 }
 
-/// A raw timestamped clientbound network packet from a replay stream.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TimestampedPacket {
-    /// Milliseconds since recording start.
-    pub timestamp_ms: u32,
-    /// Protocol packet ID.
-    pub id: i32,
-    /// Unframed packet payload bytes (excluding the VarInt packet ID).
-    pub payload: Vec<u8>,
-}
+pub use crate::packet_source::TimestampedPacket;
 
 impl TimestampedPacket {
     pub fn new(timestamp_ms: u32, id: i32, payload: Vec<u8>) -> Self {
@@ -109,6 +118,14 @@ impl TimestampedPacket {
     }
 }
 
+/// A bookmark stored with a replay, without player identity data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub time_ms: u32,
+    pub label: String,
+}
+
 /// A file name beside `dest` that no other writer in this or another process
 /// picks: `<dest>.<pid>-<nanos>.<suffix>`.
 fn sibling(dest: &Path, suffix: &str) -> PathBuf {
@@ -118,6 +135,36 @@ fn sibling(dest: &Path, suffix: &str) -> PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{nanos}.{suffix}", std::process::id()));
     dest.with_file_name(name)
+}
+
+#[cfg(not(windows))]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 /// The metadata beside a stream: `<stream>.meta.json`.
@@ -146,6 +193,7 @@ pub struct McprWriter {
     temp_meta_path: PathBuf,
     writer: Option<BufWriter<File>>,
     metadata: Metadata,
+    markers: Vec<Marker>,
     packet_count: usize,
     /// Bytes of whole frames in the stream: what `finish` packages.
     bytes_written: u64,
@@ -162,21 +210,11 @@ impl McprWriter {
     /// Create a new replay writer that writes packets to a temporary stream file
     /// and finalizes into `dest_path` when finished.
     ///
-    /// Any recording a crash left in the destination's folder is packaged first
-    /// (see [`recover_crashed_recordings`]).
+    /// A crash's leftovers in the destination's folder are not packaged here:
+    /// [`recover_crashed_recordings_in_background`] does that off the caller's thread.
     pub fn new(dest_path: PathBuf, metadata: Metadata) -> io::Result<Self> {
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
-            if !parent.as_os_str().is_empty() {
-                match recover_crashed_recordings(parent) {
-                    Ok(report) if !report.recovered.is_empty() => log::info!(
-                        "Studio: recovered {} recording(s) a crash left behind",
-                        report.recovered.len()
-                    ),
-                    Ok(_) => {}
-                    Err(e) => log::warn!("Studio: could not look for crashed recordings: {e}"),
-                }
-            }
         }
         let temp_tmcpr_path = sibling(&dest_path, "tmcpr.tmp");
         let temp_meta_path = metadata_beside(&temp_tmcpr_path);
@@ -196,6 +234,7 @@ impl McprWriter {
             temp_meta_path,
             writer,
             metadata,
+            markers: Vec::new(),
             packet_count: 0,
             bytes_written: 0,
             last_timestamp_ms: 0,
@@ -253,6 +292,12 @@ impl McprWriter {
         Ok(())
     }
 
+    /// Add a bookmark to the recording. Markers contain no player identity data.
+    pub fn add_marker(&mut self, time_ms: u32, label: String) {
+        self.markers.push(Marker { time_ms, label });
+        self.markers.sort_by_key(|marker| marker.time_ms);
+    }
+
     pub fn packet_count(&self) -> usize {
         self.packet_count
     }
@@ -294,7 +339,7 @@ impl McprWriter {
         metadata.duration = self.last_timestamp_ms;
         let json = serde_json::to_vec_pretty(&metadata)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(&self.temp_meta_path, json)
+        write_private_file(&self.temp_meta_path, &json)
     }
 
     /// Complete recording, write `metaData.json`, package into `.mcpr` ZIP,
@@ -340,6 +385,7 @@ impl McprWriter {
             &self.metadata,
             &self.temp_tmcpr_path,
             self.bytes_written,
+            &self.markers,
             part,
         )?;
         fs::rename(part, &self.dest_path)
@@ -349,7 +395,13 @@ impl McprWriter {
 /// Package `bytes` of `stream` and `metadata` into the archive at `part`.
 ///
 /// The caller syncs and renames it into place; nothing here touches `stream`.
-fn package_stream(metadata: &Metadata, stream: &Path, bytes: u64, part: &Path) -> io::Result<()> {
+fn package_stream(
+    metadata: &Metadata,
+    stream: &Path,
+    bytes: u64,
+    markers: &[Marker],
+    part: &Path,
+) -> io::Result<()> {
     let mut zip = zip::ZipWriter::new(File::create_new(part)?);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -362,11 +414,30 @@ fn package_stream(metadata: &Metadata, stream: &Path, bytes: u64, part: &Path) -
     // Zip64, so a recording past 4 GiB still finishes.
     zip.start_file("recording.tmcpr", options.large_file(true))?;
     let mut input = BufReader::new(File::open(stream)?).take(bytes);
-    if io::copy(&mut input, &mut zip)? != bytes {
+    let mut checksum = crc32fast::Hasher::new();
+    let mut copied = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        checksum.update(&buffer[..count]);
+        zip.write_all(&buffer[..count])?;
+        copied += count as u64;
+    }
+    if copied != bytes {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the stream file is shorter than what was written",
         ));
+    }
+    zip.start_file("recording.tmcpr.crc32", options)?;
+    write!(zip, "{:08x}", checksum.finalize())?;
+
+    if !markers.is_empty() {
+        zip.start_file(MARKERS_ENTRY, options)?;
+        serde_json::to_writer_pretty(&mut zip, markers).map_err(io::Error::other)?;
     }
 
     let file = zip.finish().map_err(io::Error::other)?;
@@ -402,33 +473,356 @@ fn frame_head(data: &[u8], offset: usize) -> Option<(u32, usize, usize)> {
     Some((timestamp_ms, length, id_bytes.len() - reader.rest().len()))
 }
 
-/// The frame at `offset`: `(timestamp_ms, id, payload range, next offset)`, or `None` when it
-/// isn't whole (a short header, a length past the end, or an id that doesn't
-/// fit in its length). The index and `next_packet` both read frames through
-/// this, so they agree on where a damaged stream ends.
-fn frame_at(data: &[u8], offset: usize) -> Option<(u32, i32, std::ops::Range<usize>, usize)> {
-    let (timestamp_ms, length, _) = frame_head(data, offset)?;
-    let start = offset + 8;
-    let end = start.checked_add(length)?;
-    let body = data.get(start..end)?;
-    let mut reader = Reader::new(body);
-    let id = reader.varint().ok()?;
-    let payload_start = end - reader.rest().len();
-    Some((timestamp_ms, id, payload_start..end, end))
+/// Byte positions for one complete packet frame in the temporary stream.
+struct FrameLocation {
+    timestamp_ms: u32,
+    id: i32,
+    payload_start: u64,
+    payload_end: u64,
+    next: u64,
+}
+
+/// Read one whole frame from a seekable stream. A partial header/body/ID ends
+/// the readable stream, matching crash recovery's handling of truncated data.
+fn frame_at<R: Read + Seek>(
+    stream: &mut R,
+    offset: u64,
+    end: u64,
+) -> io::Result<Option<FrameLocation>> {
+    if end.saturating_sub(offset) < 8 {
+        return Ok(None);
+    }
+    stream.seek(SeekFrom::Start(offset))?;
+    let mut header = [0; 8];
+    stream.read_exact(&mut header)?;
+    let timestamp_ms = u32::from_be_bytes(header[..4].try_into().unwrap());
+    let length = u32::from_be_bytes(header[4..].try_into().unwrap()) as u64;
+    let body_start = offset + 8;
+    let Some(next) = body_start.checked_add(length) else {
+        return Ok(None);
+    };
+    if length == 0 || next > end {
+        return Ok(None);
+    }
+    let id_bytes_len = length.min(5) as usize;
+    let mut id_bytes = [0; 5];
+    stream.read_exact(&mut id_bytes[..id_bytes_len])?;
+    let mut packet = Reader::new(&id_bytes[..id_bytes_len]);
+    let Ok(id) = packet.varint() else {
+        return Ok(None);
+    };
+    let payload_start = body_start + (id_bytes_len - packet.rest().len()) as u64;
+    stream.seek(SeekFrom::Start(next))?;
+    Ok(Some(FrameLocation {
+        timestamp_ms,
+        id,
+        payload_start,
+        payload_end: next,
+        next,
+    }))
+}
+
+struct SparseIndexEntry {
+    timestamp_ms: u32,
+    frame_offset: u64,
+    group_start: u64,
+}
+
+/// Disk-backed inflated stream. The system removes it once its handle closes
+/// (deleted on close on Windows, unlinked at once elsewhere), so it never
+/// outlives the reader, not even a process that ends without unwinding.
+struct TemporaryStream {
+    #[cfg(test)]
+    path: PathBuf,
+    reader: BufReader<File>,
+}
+
+impl TemporaryStream {
+    fn create() -> io::Result<Self> {
+        let mut last_error = None;
+        for attempt in 0..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "horizon-mcpr-{}-{nanos}-{attempt}.tmcpr",
+                std::process::id()
+            ));
+            match create_temporary_file(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        #[cfg(test)]
+                        path,
+                        reader: BufReader::with_capacity(64 * 1024, file),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("could not create stream temp file")))
+    }
+}
+
+/// A new private file the system deletes when its last handle closes.
+#[cfg(windows)]
+fn create_temporary_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn create_temporary_file(path: &Path) -> io::Result<File> {
+    let file = create_private_file(path)?;
+    fs::remove_file(path)?;
+    Ok(file)
+}
+
+/// The error a reader gives up with once its `cancel` flag is set.
+fn cancelled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "reading the recording was cancelled",
+    )
 }
 
 /// Reader for opening and streaming `.mcpr` replay files.
 pub struct McprReader {
     pub metadata: Metadata,
-    tmcpr_data: Vec<u8>,
+    stream: TemporaryStream,
     /// Where `next_packet` reads next.
-    position: usize,
+    position: u64,
     /// The end of the last whole frame: the stream stops here.
-    end: usize,
-    /// `(timestamp_ms, byte_offset)` of each whole frame. Timestamps never go
-    /// backwards here: one earlier than the frame before it is indexed at that
-    /// frame's time, so seeking stays defined on a damaged file.
-    packet_index: Vec<(u32, usize)>,
+    end: u64,
+    /// Sparse frame index; timestamps are normalized to never go backwards.
+    packet_index: Vec<SparseIndexEntry>,
+    total_packets: usize,
+    /// The last frame's timestamp (normalized): where the packet stream ends.
+    last_timestamp_ms: u32,
+    archive: zip::ZipArchive<File>,
+    revision: ArchiveRevision,
+    /// Bookmarks stored in the replay archive, in timeline order.
+    pub markers: Vec<Marker>,
+}
+
+/// Identity and revision at the time the archive was read or last saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArchiveRevision {
+    identity: FileIdentity,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl ArchiveRevision {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            identity: FileIdentity::of(file)?,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    fn stale() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the recording changed since the replay opened it",
+        )
+    }
+
+    fn check(self, parent: &Dir, name: &Path) -> io::Result<()> {
+        if !parent.symlink_metadata(name)?.is_file() {
+            return Err(Self::stale());
+        }
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            // Never block if a non-regular file took the name after the stat.
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = parent.open_with(name, &options)?.into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || reparse_point(&metadata) || Self::of(&file)? != self {
+            return Err(Self::stale());
+        }
+        Ok(())
+    }
+}
+
+/// A private sibling that will never grow past the physical archive limit.
+/// The ZIP writer can seek back to patch headers, so the cap is on the offset,
+/// not the total number of bytes written.
+struct CappedWrite<W> {
+    inner: W,
+    offset: u64,
+    max: u64,
+}
+
+impl<W> CappedWrite<W> {
+    fn new(inner: W, max: u64) -> Self {
+        Self {
+            inner,
+            offset: 0,
+            max,
+        }
+    }
+}
+
+impl<W: Write> Write for CappedWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.max.saturating_sub(self.offset) {
+            return Err(edit_too_large());
+        }
+        let written = self.inner.write(buf)?;
+        self.offset += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CappedWrite<W> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.offset = self.inner.seek(position)?;
+        Ok(self.offset)
+    }
+}
+
+fn edit_too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, "replay storage limit exceeded")
+}
+
+fn mod_data_entry(owner: &str) -> io::Result<String> {
+    // Package ids are already authenticated by the host. Keep the ZIP namespace
+    // unambiguous even for internal callers (no aliases or path separators).
+    if !(1..=64).contains(&owner.len())
+        || !owner
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mod id",
+        ));
+    }
+    Ok(format!("horizon/mod-data/{owner}.bin"))
+}
+
+/// Rewrite one entry (and remove its legacy alias, if any). Copy unrelated
+/// entries in compressed form: neither the packet stream nor unknown ZIP
+/// entries are inflated or recompressed. Playback keeps its own stream open.
+fn replace_entry(
+    archive: &mut zip::ZipArchive<File>,
+    revision: ArchiveRevision,
+    path: &Path,
+    name: &str,
+    legacy: Option<&str>,
+    contents: Option<&[u8]>,
+) -> io::Result<(zip::ZipArchive<File>, ArchiveRevision)> {
+    if revision.len > MAX_ARCHIVE_EDIT_BYTES {
+        return Err(edit_too_large());
+    }
+    if archive.has_duplicate_names() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate archive entries",
+        ));
+    }
+    let file_name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+    revision.check(&parent, file_name)?;
+
+    let part = sibling(Path::new(".horizon-replay"), "part");
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = parent.open_with(&part, &options)?.into_std();
+    let result = (|| {
+        let mut output = zip::ZipWriter::new(CappedWrite::new(file, MAX_ARCHIVE_EDIT_BYTES));
+        output.set_raw_comment(archive.comment().into())?;
+        if let Some(data) = archive.raw_zip64_extensible_data_sector() {
+            output.set_raw_zip64_extensible_data_sector(data.into());
+        }
+        let mut remaining = MAX_ARCHIVE_EDIT_BYTES;
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index)?;
+            let entry_name = entry.name_raw();
+            if entry_name == name.as_bytes() || legacy.is_some_and(|l| entry_name == l.as_bytes()) {
+                continue;
+            }
+            // The raw copier does not preserve encryption flags in this ZIP build.
+            if entry.encrypted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cannot preserve an encrypted replay entry",
+                ));
+            }
+            remaining = remaining
+                .checked_sub(entry.compressed_size())
+                .ok_or_else(edit_too_large)?;
+            output.raw_copy_file(entry)?;
+        }
+        if let Some(contents) = contents {
+            output.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )?;
+            output.write_all(contents)?;
+        }
+        let file = output.finish()?.inner;
+        file.sync_all()?;
+        #[cfg(windows)]
+        let file = {
+            // Windows can defer the final modification time until the write handle closes.
+            let identity = FileIdentity::of(&file)?;
+            drop(file);
+            let mut options = CapOpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let file = parent.open_with(&part, &options)?.into_std();
+            if FileIdentity::of(&file)? != identity {
+                return Err(ArchiveRevision::stale());
+            }
+            file
+        };
+        let saved_revision = ArchiveRevision::of(&file)?;
+        let saved = zip::ZipArchive::new(file)?;
+        // Check again after the copy: don't publish over a replacement that
+        // arrived while the sibling was being written.
+        revision.check(&parent, file_name)?;
+        parent.rename(&part, &parent, file_name)?;
+        Ok((saved, saved_revision))
+    })();
+    if result.is_err() {
+        let _ = parent.remove_file(&part);
+    }
+    result
 }
 
 fn read_entry(archive: &mut zip::ZipArchive<File>, name: &str, max: u64) -> io::Result<Vec<u8>> {
@@ -446,10 +840,70 @@ fn read_entry(archive: &mut zip::ZipArchive<File>, name: &str, max: u64) -> io::
     Ok(bytes)
 }
 
+fn read_optional_entry(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+    max: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    match archive.by_name(name) {
+        Ok(entry) => {
+            if entry.size() > max || entry.compressed_size() > MAX_EDIT_ENTRY_COMPRESSED_BYTES {
+                return Err(edit_too_large());
+            }
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            entry.take(max + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max {
+                return Err(edit_too_large());
+            }
+            Ok(Some(bytes))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    }
+}
+
+fn read_optional_json<T: for<'de> Deserialize<'de>>(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+    max: u64,
+) -> io::Result<Option<T>> {
+    read_optional_entry(archive, name, max)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+        .transpose()
+}
+
+fn marker_entry(markers: &[Marker]) -> io::Result<Option<Vec<u8>>> {
+    if markers.is_empty() {
+        return Ok(None);
+    }
+    let mut json = CappedWrite::new(Vec::new(), REPLAY_EDIT_MAX_BYTES as u64);
+    serde_json::to_writer_pretty(&mut json, markers).map_err(io::Error::from)?;
+    Ok(Some(json.inner))
+}
+
 impl McprReader {
     /// Open an `.mcpr` replay archive from disk.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Read an `.mcpr` replay archive from a file already open, as a caller that checked where
+    /// the file is opened it: nothing is looked up by path again.
+    pub fn from_file(file: File) -> io::Result<Self> {
+        Self::from_file_cancellable(file, &AtomicBool::new(false))
+    }
+
+    /// As [`McprReader::from_file`], giving up with `Interrupted` soon after `cancel` is set:
+    /// inflating the stream and indexing it both check it as they go.
+    pub fn from_file_cancellable(file: File, cancel: &AtomicBool) -> io::Result<Self> {
+        // A request superseded before its worker started doesn't parse the archive at all.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let revision = ArchiveRevision::of(&file)?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -466,31 +920,170 @@ impl McprReader {
             ));
         }
 
-        let tmcpr_data = read_entry(&mut archive, "recording.tmcpr", MAX_STREAM_BYTES)?;
-
+        let mut stream_entry = archive
+            .by_name("recording.tmcpr")
+            .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
+        if stream_entry.size() > MAX_STREAM_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("recording.tmcpr is larger than {MAX_STREAM_BYTES} bytes"),
+            ));
+        }
+        let mut stream = TemporaryStream::create()?;
+        let mut stream_size = 0u64;
+        let mut stream_crc = crc32fast::Hasher::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let count = stream_entry.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            stream_size = stream_size.checked_add(count as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "recording.tmcpr is too large")
+            })?;
+            if stream_size > MAX_STREAM_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("recording.tmcpr is larger than {MAX_STREAM_BYTES} bytes"),
+                ));
+            }
+            stream_crc.update(&buffer[..count]);
+            stream.reader.get_mut().write_all(&buffer[..count])?;
+        }
+        let actual_crc = stream_crc.finalize();
+        drop(stream_entry);
+        if let Ok(crc_entry) = archive.by_name("recording.tmcpr.crc32") {
+            let mut expected = String::new();
+            crc_entry.take(64).read_to_string(&mut expected)?;
+            let expected = expected.trim();
+            let actual = format!("{actual_crc:08x}");
+            if expected.len() != 8 || !expected.eq_ignore_ascii_case(&actual) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "recording.tmcpr CRC32 mismatch",
+                ));
+            }
+        }
+        let mut markers = read_optional_json::<Vec<Marker>>(
+            &mut archive,
+            MARKERS_ENTRY,
+            REPLAY_EDIT_MAX_BYTES as u64,
+        )?
+        .unwrap_or_default();
+        markers.sort_by_key(|marker| marker.time_ms);
         // A recording that stopped mid-write ends in a frame that isn't whole:
         // indexing and playback both stop before it.
         let mut packet_index = Vec::new();
-        let mut offset = 0;
+        let mut offset = 0u64;
         let mut latest = 0;
-        while let Some((timestamp_ms, _, _, next)) = frame_at(&tmcpr_data, offset) {
-            latest = latest.max(timestamp_ms);
-            packet_index.push((latest, offset));
-            offset = next;
+        let mut group_start = 0u64;
+        let mut total_packets = 0usize;
+        while let Some(frame) = frame_at(&mut stream.reader, offset, stream_size)? {
+            if total_packets.is_multiple_of(STREAM_INDEX_STRIDE) && cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            if total_packets == 0 || frame.timestamp_ms > latest {
+                latest = frame.timestamp_ms;
+                group_start = offset;
+            }
+            if total_packets.is_multiple_of(STREAM_INDEX_STRIDE) {
+                packet_index.push(SparseIndexEntry {
+                    timestamp_ms: latest,
+                    frame_offset: offset,
+                    group_start,
+                });
+            }
+            total_packets += 1;
+            offset = frame.next;
         }
+        stream.reader.seek(SeekFrom::Start(0))?;
 
         Ok(Self {
             metadata,
-            tmcpr_data,
+            stream,
             position: 0,
             end: offset,
             packet_index,
+            total_packets,
+            last_timestamp_ms: latest,
+            archive,
+            revision,
+            markers,
         })
+    }
+
+    pub(super) fn archive_identity(&self) -> FileIdentity {
+        self.revision.identity
+    }
+
+    /// Read a single owner on demand; arbitrary mod entries never affect playback.
+    pub(super) fn read_mod_data(&mut self, owner: &str) -> io::Result<Option<Vec<u8>>> {
+        let name = mod_data_entry(owner)?;
+        let max = REPLAY_EDIT_MAX_BYTES as u64;
+        match read_optional_entry(&mut self.archive, &name, max)? {
+            None if owner == REPLAY_STUDIO_OWNER => {
+                read_optional_entry(&mut self.archive, LEGACY_STUDIO_ENTRY, max)
+            }
+            data => Ok(data),
+        }
+    }
+
+    pub(super) fn write_mod_data(
+        &mut self,
+        path: &Path,
+        owner: &str,
+        data: Option<&[u8]>,
+    ) -> io::Result<()> {
+        if data.is_some_and(|data| data.len() > REPLAY_EDIT_MAX_BYTES) {
+            return Err(edit_too_large());
+        }
+        let legacy = (owner == REPLAY_STUDIO_OWNER).then_some(LEGACY_STUDIO_ENTRY);
+        self.edit(path, &mod_data_entry(owner)?, legacy, data)
+    }
+
+    pub(super) fn replace_markers(&mut self, path: &Path, markers: Vec<Marker>) -> io::Result<()> {
+        let json = marker_entry(&markers)?;
+        self.edit(path, MARKERS_ENTRY, None, json.as_deref())?;
+        self.markers = markers;
+        Ok(())
+    }
+
+    pub(super) fn insert_marker(&mut self, path: &Path, marker: Marker) -> io::Result<()> {
+        let at = self
+            .markers
+            .partition_point(|entry| entry.time_ms <= marker.time_ms);
+        self.markers.insert(at, marker);
+        let result = marker_entry(&self.markers)
+            .and_then(|json| self.edit(path, MARKERS_ENTRY, None, json.as_deref()));
+        if result.is_err() {
+            self.markers.remove(at);
+        }
+        result
+    }
+
+    fn edit(
+        &mut self,
+        path: &Path,
+        name: &str,
+        legacy: Option<&str>,
+        data: Option<&[u8]>,
+    ) -> io::Result<()> {
+        (self.archive, self.revision) =
+            replace_entry(&mut self.archive, self.revision, path, name, legacy, data)?;
+        Ok(())
+    }
+
+    /// The last packet's timestamp, 0 for a recording without packets.
+    pub fn last_timestamp_ms(&self) -> u32 {
+        self.last_timestamp_ms
     }
 
     /// Total number of packets indexed in the recording.
     pub fn total_packets(&self) -> usize {
-        self.packet_index.len()
+        self.total_packets
     }
 
     /// Read the next timestamped packet from the current position, or `None`
@@ -499,15 +1092,23 @@ impl McprReader {
         if self.position >= self.end {
             return Ok(None);
         }
-        let Some((timestamp_ms, id, payload, next)) = frame_at(&self.tmcpr_data, self.position)
-        else {
+        let Some(frame) = frame_at(&mut self.stream.reader, self.position, self.end)? else {
             return Ok(None);
         };
-        self.position = next;
+        let payload_len =
+            usize::try_from(frame.payload_end - frame.payload_start).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "packet payload is too large")
+            })?;
+        let mut payload = vec![0; payload_len];
+        self.stream
+            .reader
+            .seek(SeekFrom::Start(frame.payload_start))?;
+        self.stream.reader.read_exact(&mut payload)?;
+        self.position = frame.next;
         Ok(Some(TimestampedPacket {
-            timestamp_ms,
-            id,
-            payload: self.tmcpr_data[payload].to_vec(),
+            timestamp_ms: frame.timestamp_ms,
+            id: frame.id,
+            payload,
         }))
     }
 
@@ -518,24 +1119,40 @@ impl McprReader {
     /// Starting at the first packet of a millisecond keeps the packets that
     /// arrived together, such as a chunk and the entities in it, together.
     pub fn seek_to_timestamp(&mut self, target_timestamp_ms: u32) -> io::Result<Option<u32>> {
+        let Some(first) = self.packet_index.first() else {
+            return Ok(None);
+        };
         let after = self
             .packet_index
-            .partition_point(|&(ts, _)| ts <= target_timestamp_ms);
-        let chosen = match after.checked_sub(1) {
-            Some(last) => self.packet_index[last].0,
-            None => match self.packet_index.first() {
-                Some(&(ts, _)) => ts,
-                None => return Ok(None),
-            },
-        };
-        let idx = self.packet_index.partition_point(|&(ts, _)| ts < chosen);
-        self.position = self.packet_index[idx].1;
-        Ok(Some(chosen))
+            .partition_point(|entry| entry.timestamp_ms <= target_timestamp_ms);
+        let anchor = &self.packet_index[after.saturating_sub(1)];
+        let mut chosen_timestamp = anchor.timestamp_ms;
+        let mut chosen_position = anchor.group_start;
+        let mut latest = anchor.timestamp_ms;
+        let mut offset = anchor.frame_offset;
+        while let Some(frame) = frame_at(&mut self.stream.reader, offset, self.end)? {
+            latest = latest.max(frame.timestamp_ms);
+            if latest > target_timestamp_ms {
+                break;
+            }
+            if latest > chosen_timestamp {
+                chosen_timestamp = latest;
+                chosen_position = offset;
+            }
+            offset = frame.next;
+        }
+        if after == 0 {
+            chosen_timestamp = first.timestamp_ms;
+            chosen_position = first.group_start;
+        }
+        self.position = chosen_position;
+        Ok(Some(chosen_timestamp))
     }
 
     /// Reset stream reading to the beginning.
     pub fn rewind(&mut self) -> io::Result<()> {
         self.position = 0;
+        self.stream.reader.seek(SeekFrom::Start(0))?;
         Ok(())
     }
 }
@@ -637,6 +1254,26 @@ pub fn recover_crashed_recordings(dir: &Path) -> io::Result<RecoveryReport> {
     Ok(report)
 }
 
+/// [`recover_crashed_recordings`] on a thread of its own, so starting a recording never waits
+/// for the packaging of older ones. Run it after the new stream exists: that stream is locked
+/// and carries this process's pid, so recovery leaves it (and any archive of this process still
+/// being finished) alone. What it does is logged.
+pub fn recover_crashed_recordings_in_background(dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("Recording recovery".into())
+        .spawn(move || match recover_crashed_recordings(&dir) {
+            Ok(report) if !report.recovered.is_empty() => log::info!(
+                "Studio: recovered {} recording(s) a crash left behind",
+                report.recovered.len()
+            ),
+            Ok(_) => {}
+            Err(e) => log::warn!("Studio: could not look for crashed recordings: {e}"),
+        });
+    if let Err(e) = spawned {
+        log::warn!("Studio: could not look for crashed recordings: {e}");
+    }
+}
+
 /// Whether the writer of `stream` may still be running.
 ///
 /// Err on the side of yes: packaging a live recording would take the stream from
@@ -716,7 +1353,7 @@ fn recover_stream(
     metadata.duration = whole.last_timestamp_ms;
     let dest = free_name(dest);
     let part = sibling(&dest, "mcpr.part");
-    if let Err(e) = package_stream(&metadata, stream, whole.bytes, &part) {
+    if let Err(e) = package_stream(&metadata, stream, whole.bytes, &[], &part) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
@@ -911,6 +1548,82 @@ mod tests {
         assert_eq!(reader.next_packet().unwrap(), None);
     }
 
+    #[test]
+    fn oversized_mod_data_is_refused_without_touching_the_archive() {
+        let scratch = Scratch::new("owned_data_cap");
+        let path = scratch.0.join("replay.mcpr");
+        let mut writer = McprWriter::new(path.clone(), Metadata::default()).unwrap();
+        writer.write_packet(0, 1, &[10, 20, 30]).unwrap();
+        writer.finish(0).unwrap();
+
+        let oversize = vec![0; REPLAY_EDIT_MAX_BYTES + 1];
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut zip = zip::ZipWriter::new_append(file).unwrap();
+        zip.start_file(
+            "horizon/mod-data/editor.bin",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&oversize).unwrap();
+        zip.finish().unwrap();
+
+        // An oversized optional entry doesn't keep the replay from opening.
+        let original = fs::read(&path).unwrap();
+        let mut reader = McprReader::open(&path).unwrap();
+        assert_eq!(
+            reader.read_mod_data("editor").unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(
+            reader
+                .write_mod_data(&path, "editor", Some(&oversize))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(
+            (packet.timestamp_ms, packet.id, packet.payload),
+            (0, 1, vec![10, 20, 30])
+        );
+    }
+
+    #[test]
+    fn markers_round_trip_and_replace_without_changing_packets() {
+        let scratch = Scratch::new("markers");
+        let path = scratch.0.join("markers.mcpr");
+        let mut writer = McprWriter::new(path.clone(), Metadata::default()).unwrap();
+        writer.write_packet(0, 1, &[10, 20, 30]).unwrap();
+        writer.add_marker(250, "Bookmark".into());
+        writer.finish(250).unwrap();
+
+        let mut first = McprReader::open(&path).unwrap();
+        assert_eq!(
+            first.markers,
+            vec![Marker {
+                time_ms: 250,
+                label: "Bookmark".into()
+            }]
+        );
+        let replacement = vec![Marker {
+            time_ms: 400,
+            label: "Cut".into(),
+        }];
+        first.replace_markers(&path, replacement.clone()).unwrap();
+        let mut reopened = McprReader::open(&path).unwrap();
+        assert_eq!(reopened.markers, replacement);
+        assert_eq!(
+            reopened.next_packet().unwrap().unwrap().payload,
+            [10, 20, 30]
+        );
+    }
+
     /// Seeking lands on the first packet of a millisecond, never in the middle
     /// of packets that share it.
     #[test]
@@ -931,6 +1644,97 @@ mod tests {
             );
             assert_eq!(reader.next_packet().unwrap().unwrap().id, id, "{target}");
         }
+    }
+
+    /// Large timestamp groups remain seekable even when sparse anchors land
+    /// inside them, while index memory grows with stream size rather than every
+    /// packet.
+    #[test]
+    fn sparse_index_seeks_to_timestamp_group_starts() {
+        let scratch = Scratch::new("sparse-index");
+        let mut tmcpr = Vec::new();
+        for packet in 0..3072u32 {
+            let timestamp = u32::from(packet >= 1500) * 10;
+            frame(&mut tmcpr, timestamp, 2, &[0x01, packet as u8]);
+        }
+        let mut reader = open_stream(&scratch, &tmcpr);
+        let temp_path = reader.stream.path.clone();
+        assert_eq!(reader.total_packets(), 3072);
+        assert_eq!(reader.packet_index.len(), 3);
+
+        assert_eq!(reader.seek_to_timestamp(0).unwrap(), Some(0));
+        assert_eq!(reader.next_packet().unwrap().unwrap().payload, vec![0x00]);
+        assert_eq!(reader.seek_to_timestamp(10).unwrap(), Some(10));
+        assert_eq!(reader.next_packet().unwrap().unwrap().payload, vec![220]);
+
+        drop(reader);
+        assert!(!temp_path.exists(), "temporary stream is removed on close");
+    }
+
+    /// The inflated stream lives only as long as its handle, which the system closes even for
+    /// a process that never unwinds; a reader whose cancel flag is set gives up before reading.
+    #[test]
+    fn the_temporary_stream_goes_with_its_handle_and_a_cancelled_read_stops() {
+        let stream = TemporaryStream::create().unwrap();
+        let path = stream.path.clone();
+        // Elsewhere than Windows the name is gone at once; on Windows, once the handle closes.
+        #[cfg(not(windows))]
+        assert!(!path.exists());
+        let TemporaryStream { reader, .. } = stream;
+        drop(reader);
+        assert!(!path.exists(), "nothing of the stream is left by name");
+
+        let scratch = Scratch::new("cancel");
+        let mut tmcpr = Vec::new();
+        frame(&mut tmcpr, 0, 2, &[0x01, 1]);
+        let path = scratch.0.join("r.mcpr");
+        archive(
+            &path,
+            &serde_json::to_vec(&Metadata::default()).unwrap(),
+            &tmcpr,
+        );
+        let cancel = AtomicBool::new(true);
+        let Err(error) = McprReader::from_file_cancellable(File::open(&path).unwrap(), &cancel)
+        else {
+            panic!("a cancelled read gives up");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+
+        // Cancelled before it started: not even a broken archive is parsed.
+        let broken = scratch.0.join("broken.mcpr");
+        fs::write(&broken, b"PK not a zip").unwrap();
+        let Err(error) = McprReader::from_file_cancellable(File::open(&broken).unwrap(), &cancel)
+        else {
+            panic!("a cancelled read gives up");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let Err(error) = McprReader::from_file_cancellable(
+            File::open(&broken).unwrap(),
+            &AtomicBool::new(false),
+        ) else {
+            panic!("a broken archive is refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn streaming_reader_checks_the_mcpr_stream_crc() {
+        let scratch = Scratch::new("crc");
+        let path = scratch.0.join("bad-crc.mcpr");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("metaData.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(&Metadata::default()).unwrap())
+            .unwrap();
+        zip.start_file("recording.tmcpr", options).unwrap();
+        zip.write_all(&[1, 2, 3]).unwrap();
+        zip.start_file("recording.tmcpr.crc32", options).unwrap();
+        zip.write_all(b"00000000").unwrap();
+        zip.finish().unwrap();
+
+        let error = McprReader::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("CRC32 mismatch"));
     }
 
     /// A timestamp that goes backwards is played as stored but indexed at the
@@ -1089,6 +1893,37 @@ mod tests {
         assert_eq!(first.payload, vec![10, 20]);
         assert_eq!(reader.next_packet().unwrap().unwrap().id, 0x02);
         assert_eq!(reader.next_packet().unwrap(), None);
+    }
+
+    /// Starting a recording packages the crash's leftovers on a thread of its own: the new
+    /// writer's stream is left alone, and the old one becomes a recording without the caller
+    /// waiting for it.
+    #[test]
+    fn leftovers_are_recovered_in_the_background_beside_a_new_recording() {
+        let scratch = Scratch::new("background");
+        let mut tmcpr = Vec::new();
+        frame(&mut tmcpr, 5, 1, &[0x01]);
+        let stream = leftover(&scratch, "old", None, &tmcpr);
+        let mut writer = McprWriter::new(scratch.0.join("new.mcpr"), Metadata::default()).unwrap();
+        writer.write_packet(0, 0x01, &[]).unwrap();
+        assert!(
+            stream.exists(),
+            "making a writer does not wait for recovery"
+        );
+
+        recover_crashed_recordings_in_background(scratch.0.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while stream.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!stream.exists(), "the leftover was recovered");
+        assert!(scratch.0.join("old.mcpr").exists());
+        assert!(
+            writer.stream_path().exists(),
+            "the live recording's stream was left alone"
+        );
+        writer.finish(1).unwrap();
+        assert!(scratch.0.join("new.mcpr").exists());
     }
 
     /// A leftover from before the sidecar existed is still packaged, with the

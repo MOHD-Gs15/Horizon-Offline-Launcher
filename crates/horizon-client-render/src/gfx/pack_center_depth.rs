@@ -1,7 +1,10 @@
 //! `centerDepthSmooth`'s input: `depthtex0` at the centre of the screen. A depth texture can
-//! only be copied whole, so each frame a one-pixel pass loads that texel into a 1x1 `R32Float`
+//! only be copied whole, so each frame a one-pixel pass loads that texel into a 1x1 `R32Uint`
 //! target, copied to one of a few small buffers and read back frames later without waiting for
 //! the GPU (as `timing.rs` reads its timestamps); `FrameUniforms` smooths the latest value.
+//! The target holds the depth's bits, not the float: OpenGL renders to `R32Uint` everywhere
+//! (GLES 3.0 core), while an `R32Float` target needs `EXT_color_buffer_float`, which llvmpipe
+//! and some drivers lack (arismoko/horizon#2386).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,9 +26,10 @@ const SHADER: &str = "
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
-@fragment fn fs() -> @location(0) vec4<f32> {
+// The depth's bits, read back as the f32 they are.
+@fragment fn fs() -> @location(0) vec4<u32> {
     let centre = vec2<i32>(textureDimensions(depth) / 2u);
-    return vec4<f32>(textureLoad(depth, centre, 0).r, 0.0, 0.0, 1.0);
+    return vec4<u32>(bitcast<u32>(textureLoad(depth, centre, 0).r), 0u, 0u, 1u);
 }
 ";
 
@@ -82,7 +86,7 @@ impl CenterDepth {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let format = wgpu::TextureFormat::R32Float;
+        let format = wgpu::TextureFormat::R32Uint;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Shader pack centre depth"),
             layout: Some(&pipeline_layout),
@@ -195,7 +199,7 @@ impl CenterDepth {
 
     /// The readback of what the frame copied, to start by calling it right after the frame's
     /// submission: on the submit thread when the frame goes there, as culling's readback.
-    pub fn submitted(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+    pub fn submitted(&mut self) -> Option<impl FnOnce() + Send + 'static + use<>> {
         let copied: Vec<_> = self
             .slots
             .iter()
@@ -215,6 +219,46 @@ impl CenterDepth {
                     });
             }
         })
+    }
+
+    /// Once the GPU has finished the frame (`screenshot-sequence`), the depth it copied, as
+    /// the next frame reads it: an error unless exactly that one sample was read back, never
+    /// an older one.
+    pub fn take_completed(&mut self, device: &wgpu::Device) -> Result<f32, String> {
+        self.poll_completed(device)?
+            .ok_or_else(|| "the frame's centre depth wasn't read back alone".into())
+    }
+
+    /// Take the same strict sample as a screenshot sequence once its mapping is ready.
+    pub(super) fn poll_completed(&mut self, device: &wgpu::Device) -> Result<Option<f32>, String> {
+        device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|e| e.to_string())?;
+        let state = |s: &Slot| s.state.load(Ordering::Acquire);
+        if self.slots.iter().any(|s| state(s) == PENDING) {
+            return Ok(None);
+        }
+        let mut mapped = self.slots.iter().filter(|s| state(s) == MAPPED);
+        let (Some(slot), None) = (mapped.next(), mapped.next()) else {
+            return Err("the frame's centre depth wasn't read back alone".into());
+        };
+        if self.slots.iter().any(|s| state(s) == COPIED) {
+            return Err("the frame's centre depth wasn't read back alone".into());
+        }
+        let depth = slot
+            .buffer
+            .slice(..4)
+            .get_mapped_range()
+            .map(|bytes| bytemuck::pod_read_unaligned::<f32>(&bytes[..4]))
+            .map_err(|e| e.to_string());
+        slot.buffer.unmap();
+        slot.state.store(FREE, Ordering::Release);
+        let depth = depth?;
+        if !depth.is_finite() {
+            return Err("the centre depth isn't finite".into());
+        }
+        self.latest = Some(depth.clamp(0.0, 1.0));
+        Ok(self.latest)
     }
 
     /// The newest depth read back so far, `None` before the first arrives.
@@ -245,10 +289,8 @@ mod tests {
     use super::*;
 
     fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        Some(crate::gfx::test_gpu::device(&adapter))
     }
 
     fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, depth: f32) {
@@ -265,10 +307,89 @@ mod tests {
         });
     }
 
+    /// Inline and on the submit thread: each finished frame's depth, then none left to
+    /// take; several outstanding samples are refused.
+    #[test]
+    #[ignore = "daily"]
+    fn a_finished_frame_s_depth_is_taken_alone_never_an_older_one() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, raw)) = test_device() else {
+            return;
+        };
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 3,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = depth.create_view(&Default::default());
+        for threaded in [false, true] {
+            let queue = super::super::submit::Queue::new(raw.clone(), threaded);
+            if threaded {
+                assert!(queue.threaded(), "deferred submit unavailable");
+            }
+            let mut center = CenterDepth::new(&device);
+            assert!(center.take_completed(&device).is_err());
+            for value in [0.125, 0.75, 0.25] {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                clear(&mut encoder, &view, value);
+                center.copy(&device, &mut encoder, &depth);
+                let after = center.submitted().expect("one copied sample");
+                if threaded {
+                    let job = super::super::submit::Job {
+                        encoder,
+                        surface: None,
+                        after: Some(Box::new(after)),
+                    };
+                    assert!(queue.submit_later(job).is_ok());
+                    queue.wait();
+                } else {
+                    assert_eq!(center.poll_completed(&device).unwrap(), None);
+                    queue.submit([encoder.finish()]);
+                    after();
+                }
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::from_secs(30)),
+                    })
+                    .unwrap();
+                if threaded {
+                    assert_eq!(center.take_completed(&device).unwrap(), value);
+                } else {
+                    assert_eq!(center.poll_completed(&device).unwrap(), Some(value));
+                }
+                assert_eq!(center.collect(&device), Some(value));
+                assert!(
+                    center.take_completed(&device).is_err(),
+                    "no stale latest fallback"
+                );
+            }
+            // Several outstanding copies are ambiguous, even after they all map.
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for _ in 0..SLOTS {
+                center.copy(&device, &mut encoder, &depth);
+            }
+            queue.submit([encoder.finish()]);
+            center.submitted().unwrap()();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert!(center.take_completed(&device).is_err());
+        }
+    }
+
     /// Frames that go to the submit thread start their readback there: the centre depth
     /// follows the frames instead of keeping the first ones' depth.
     #[test]
     fn the_centre_depth_follows_frames_submitted_on_the_submit_thread() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = test_device() else {
             return;
         };
@@ -319,6 +440,7 @@ mod tests {
     /// later, without the frame waiting for it.
     #[test]
     fn the_centre_depth_comes_back() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = test_device() else {
             return;
         };

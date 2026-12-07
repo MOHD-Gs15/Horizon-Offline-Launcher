@@ -24,8 +24,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 2;
-const FILE_NAME: &str = "behaviours-v2.bin";
+const VERSION: u32 = 3;
+const FILE_NAME: &str = "behaviours-v3.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
@@ -48,6 +48,7 @@ struct Snapshot {
     shapes: Vec<Shape>,
     shape_info: Vec<[u8; 3]>,
     fluid_tags: [u8; 6],
+    fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
 }
@@ -70,7 +71,7 @@ struct Fact {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Shape {
+pub(crate) struct Shape {
     coords: [Vec<f64>; 3],
     occupied: Vec<bool>,
     cube: bool,
@@ -125,6 +126,12 @@ struct Block {
     feature: Option<String>,
     grow_probability: f64,
     growth_direction: u8,
+    #[serde(default)]
+    growing_plant_head: Option<u16>,
+    #[serde(default)]
+    growing_plant_body: Option<u16>,
+    #[serde(default)]
+    growing_plant_kelp: bool,
     schedule_fluid_ticks: bool,
     weather: u8,
     ignite_odds: i32,
@@ -269,7 +276,7 @@ fn hash_contents(bytes: &[u8]) -> [u8; 32] {
     }
     let workers = pieces
         .len()
-        .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        .min(horizon_threads::available_parallelism().map_or(1, |n| n.get()));
     if workers <= 1 {
         let mut hasher = Sha256::new();
         for piece in pieces {
@@ -420,6 +427,66 @@ impl From<SoundsSnapshot> for Sounds {
     }
 }
 
+/// A shape as a snapshot keeps it: its grid, bounds and singleton identity.
+pub(crate) fn shape_wire(shape: &VoxelShape) -> Shape {
+    let sizes = shape.sizes();
+    let mut occupied = Vec::with_capacity(sizes.iter().product());
+    for x in 0..sizes[0] {
+        for y in 0..sizes[1] {
+            for z in 0..sizes[2] {
+                occupied.push(shape.is_full(x as i32, y as i32, z as i32));
+            }
+        }
+    }
+    let (min, max) = shape.discrete_bounds();
+    Shape {
+        coords: std::array::from_fn(|axis| {
+            shape
+                .coordinates(
+                    [
+                        horizon_core::geometry::Axis::X,
+                        horizon_core::geometry::Axis::Y,
+                        horizon_core::geometry::Axis::Z,
+                    ][axis],
+                )
+                .to_vec()
+        }),
+        occupied,
+        cube: shape.is_cube(),
+        coordinate_cubes: shape.cube_coordinate_axes(),
+        min,
+        max,
+        singleton: if shape.same_identity(&VoxelShape::block()) {
+            1
+        } else if shape.same_identity(&VoxelShape::empty()) {
+            2
+        } else {
+            0
+        },
+    }
+}
+
+/// The shape [`shape_wire`] kept.
+pub(crate) fn shape_from_wire(wire: Shape) -> io::Result<VoxelShape> {
+    let shape = match wire.singleton {
+        1 => VoxelShape::block(),
+        2 => VoxelShape::empty(),
+        0 => {
+            if wire.cube {
+                let sizes = std::array::from_fn(|axis| wire.coords[axis].len().saturating_sub(1));
+                VoxelShape::from_cube(sizes, &wire.occupied).map_err(|e| invalid(e.to_string()))?
+            } else {
+                VoxelShape::from_mixed_grid(wire.coords, &wire.occupied, wire.coordinate_cubes)
+                    .map_err(|e| invalid(e.to_string()))?
+            }
+        }
+        _ => return Err(invalid("invalid cached shape identity")),
+    };
+    shape
+        .with_discrete_bounds(wire.min, wire.max)
+        .map_err(|e| invalid(e.to_string()))
+}
+
 impl Snapshot {
     fn capture(behaviours: &Behaviours) -> Self {
         let tags = behaviours
@@ -435,7 +502,8 @@ impl Snapshot {
                 sturdy: fact.sturdy,
                 weak: fact.weak,
                 strong: fact.strong,
-                fluid_kind: fact.fluid.kind() as u8,
+                // A mod fluid's kind is rebuilt from its block's name on load.
+                fluid_kind: fact.fluid.kind().vanilla_index().unwrap_or(0),
                 fluid_amount: fact.fluid.amount(),
                 fluid_falling: fact.fluid.falling(),
                 emission: fact.emission,
@@ -446,47 +514,7 @@ impl Snapshot {
                 shape: fact.shape,
             })
             .collect();
-        let shapes = behaviours
-            .shapes
-            .iter()
-            .map(|shape| {
-                let sizes = shape.sizes();
-                let mut occupied = Vec::with_capacity(sizes.iter().product());
-                for x in 0..sizes[0] {
-                    for y in 0..sizes[1] {
-                        for z in 0..sizes[2] {
-                            occupied.push(shape.is_full(x as i32, y as i32, z as i32));
-                        }
-                    }
-                }
-                let (min, max) = shape.discrete_bounds();
-                Shape {
-                    coords: std::array::from_fn(|axis| {
-                        shape
-                            .coordinates(
-                                [
-                                    horizon_core::geometry::Axis::X,
-                                    horizon_core::geometry::Axis::Y,
-                                    horizon_core::geometry::Axis::Z,
-                                ][axis],
-                            )
-                            .to_vec()
-                    }),
-                    occupied,
-                    cube: shape.is_cube(),
-                    coordinate_cubes: shape.cube_coordinate_axes(),
-                    min,
-                    max,
-                    singleton: if shape.same_identity(&VoxelShape::block()) {
-                        1
-                    } else if shape.same_identity(&VoxelShape::empty()) {
-                        2
-                    } else {
-                        0
-                    },
-                }
-            })
-            .collect();
+        let shapes = behaviours.shapes.iter().map(shape_wire).collect();
         let shape_info = behaviours
             .shape_info
             .iter()
@@ -524,6 +552,9 @@ impl Snapshot {
                 feature: block.feature.as_ref().map(|v| v.to_string()),
                 grow_probability: block.grow_probability,
                 growth_direction: direction_index(block.growth_direction),
+                growing_plant_head: block.growing_plant_head.map(|v| v.0),
+                growing_plant_body: block.growing_plant_body.map(|v| v.0),
+                growing_plant_kelp: block.growing_plant_kelp,
                 schedule_fluid_ticks: block.schedule_fluid_ticks,
                 weather: block.weather,
                 ignite_odds: block.ignite_odds,
@@ -555,6 +586,7 @@ impl Snapshot {
             shapes,
             shape_info,
             fluid_tags,
+            fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
         }
@@ -576,35 +608,11 @@ impl Snapshot {
             .map(|(key, value)| (key, Arc::new(BlockSet(value))))
             .collect();
         let tags = Tags::resolve(&all_tags);
+        let hot_tags = HotTags::resolve(&all_tags);
         let shapes = self
             .shapes
             .into_iter()
-            .map(|wire| {
-                let shape = match wire.singleton {
-                    1 => VoxelShape::block(),
-                    2 => VoxelShape::empty(),
-                    0 => {
-                        if wire.cube {
-                            let sizes = std::array::from_fn(|axis| {
-                                wire.coords[axis].len().saturating_sub(1)
-                            });
-                            VoxelShape::from_cube(sizes, &wire.occupied)
-                                .map_err(|e| invalid(e.to_string()))?
-                        } else {
-                            VoxelShape::from_mixed_grid(
-                                wire.coords,
-                                &wire.occupied,
-                                wire.coordinate_cubes,
-                            )
-                            .map_err(|e| invalid(e.to_string()))?
-                        }
-                    }
-                    _ => return Err(invalid("invalid cached shape identity")),
-                };
-                shape
-                    .with_discrete_bounds(wire.min, wire.max)
-                    .map_err(|e| invalid(e.to_string()))
-            })
+            .map(shape_from_wire)
             .collect::<io::Result<Vec<_>>>()?;
         let shape_info = self
             .shape_info
@@ -618,24 +626,34 @@ impl Snapshot {
         let facts = self
             .facts
             .into_iter()
-            .map(|wire| {
+            .enumerate()
+            .map(|(id, wire)| {
                 if wire.shape < -1 || wire.shape >= shapes.len() as i32 {
                     return Err(invalid("cached shape index out of range"));
                 }
-                let fluid_kind = FluidKind::ALL
-                    .get(wire.fluid_kind as usize)
-                    .copied()
+                let fluid_kind = FluidKind::from_tick_id(wire.fluid_kind.into())
                     .ok_or_else(|| invalid("cached fluid kind out of range"))?;
+                let fluid = registry
+                    .state(BlockStateId(id as u32))
+                    .map(crate::fluid::mod_fluid_of_block)
+                    .transpose()?
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        FluidState::new(fluid_kind, wire.fluid_amount, wire.fluid_falling)
+                    });
                 Ok(StateFacts {
                     flags: wire.flags,
                     sturdy: wire.sturdy,
                     weak: wire.weak,
                     strong: wire.strong,
-                    fluid: FluidState::new(fluid_kind, wire.fluid_amount, wire.fluid_falling),
+                    fluid,
                     emission: wire.emission,
                     dampening: wire.dampening,
                     hardness: wire.hardness,
                     push: push(wire.push)?,
+                    resolved_push: super::super::piston_reactions::CachedReaction::new(push(
+                        wire.push,
+                    )?),
                     instrument: wire.instrument,
                     shape: wire.shape,
                 })
@@ -688,6 +706,9 @@ impl Snapshot {
                     feature: wire.feature.map(Arc::from),
                     grow_probability: wire.grow_probability,
                     growth_direction: direction(wire.growth_direction)?,
+                    growing_plant_head: wire.growing_plant_head.map(BlockId),
+                    growing_plant_body: wire.growing_plant_body.map(BlockId),
+                    growing_plant_kelp: wire.growing_plant_kelp,
                     schedule_fluid_ticks: wire.schedule_fluid_ticks,
                     weather: wire.weather,
                     ignite_odds: wire.ignite_odds,
@@ -740,10 +761,12 @@ impl Snapshot {
             named,
             tags,
             all_tags,
+            hot_tags,
             facts,
             shapes,
             shape_info,
             fluid_tags,
+            fluid_definitions: self.fluid_definitions,
             blocks,
             items,
             potted_by_content,
@@ -751,6 +774,7 @@ impl Snapshot {
             dynamic,
             occlusion_cache: Default::default(),
             growth: Default::default(),
+            block_maps: Default::default(),
         })
     }
 }
@@ -823,6 +847,73 @@ fn write_snapshot(
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Snapshots of other tables this crate resolves from the prepared resources
+/// (the world generator's block tables, `worldgen::generator_blocks`): the
+/// same folder ([`set_dir`]), format, checks and build hash as the behaviour
+/// snapshot. Every miss or error is `None` or a skipped write.
+pub(crate) mod keyed {
+    use super::*;
+    pub(crate) use super::{Shape, shape_from_wire, shape_wire};
+
+    /// What tells two shapes' grids apart (coordinates, cells, bounds), not
+    /// their identity.
+    pub(crate) fn grid_key(shape: &VoxelShape) -> Vec<u8> {
+        let wire = Shape {
+            singleton: 0,
+            ..shape_wire(shape)
+        };
+        postcard::to_allocvec(&wire).unwrap_or_default()
+    }
+
+    /// The cache folder, if the game set one.
+    pub(crate) fn dir() -> Option<&'static Path> {
+        DIR.get().map(PathBuf::as_path)
+    }
+
+    /// The key of a snapshot resolved from `registry` and the `files` under
+    /// `root` (the resource root): `label` (the table and its layout), this
+    /// build and the behaviour key ([`fingerprint`]: the block sources and
+    /// every registry state), and the files' contents.
+    pub(crate) fn key(
+        label: &str,
+        registry: &BlockRegistry,
+        root: &Path,
+        files: &[PathBuf],
+    ) -> io::Result<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hash_str(&mut hasher, label);
+        hasher.update(fingerprint(registry, root)?);
+        hasher.update(paths_digest(root, files)?);
+        Ok(hasher.finalize().into())
+    }
+
+    /// The payload of `dir/file_name` when it is a `magic`/`version`
+    /// snapshot made for the key `key` returns, computed only when the file
+    /// exists.
+    pub(crate) fn read(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        key: impl FnOnce() -> io::Result<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        let bytes = fs::read(dir.join(file_name)).ok()?;
+        decode_snapshot(&bytes, magic, version, &key().ok()?)
+    }
+
+    /// Replace `dir/file_name`, atomically, with a snapshot of `serialized`.
+    pub(crate) fn write(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        key: &[u8; 32],
+        serialized: &[u8],
+    ) -> io::Result<()> {
+        write_snapshot(dir, file_name, magic, version, key, serialized)
+    }
 }
 
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
@@ -974,6 +1065,73 @@ mod tests {
             serde_json::to_value(Snapshot::capture(&restored)).unwrap(),
             "all resolved fields, shape grids and identities should roundtrip",
         );
+    }
+
+    #[test]
+    fn resolved_hot_tag_predicates_match_named_queries_on_fresh_and_cached_loads() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let registry = super::super::load_registry(&root.0).unwrap();
+        let dir = root.0.join("game/.horizon-cache");
+        let bindings = [
+            ("minecraft:fire", "minecraft:fire"),
+            ("minecraft:blocks_lava_fire_spread", "minecraft:stone"),
+            ("minecraft:all_hanging_signs", "minecraft:redstone_torch"),
+            (
+                "minecraft:wall_hanging_signs",
+                "minecraft:redstone_wall_torch",
+            ),
+            ("minecraft:speleothems", "minecraft:pointed_dripstone"),
+            ("minecraft:nether_portal_frame", "minecraft:obsidian"),
+        ];
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for present in [true, false] {
+            let mut definitions = serde_json::Map::new();
+            let mut define = |name: &str, member: &str| {
+                let tag = serde_json::json!({ "values": [member] }).to_string();
+                definitions.insert(name.into(), tag.into());
+            };
+            define("test:arbitrary", "minecraft:stone");
+            if present {
+                for (tag, member) in bindings {
+                    define(tag, member);
+                }
+            }
+            fs::write(
+                root.0.join("block-tags.json"),
+                serde_json::to_vec(&definitions).unwrap(),
+            )
+            .unwrap();
+
+            assert!(load_from(&dir, &registry, &root.0).is_none());
+            let fresh = super::super::load_uncached(&registry, &root.0).unwrap();
+            write(&dir, &registry, &root.0, &fresh).unwrap();
+            let cached = load_from(&dir, &registry, &root.0).expect("cache hit");
+
+            for b in [&fresh, &cached] {
+                let hot = &b.hot_tags;
+                let handles = [
+                    hot.fire.as_deref(),
+                    hot.lava_fire_spread.as_deref(),
+                    hot.all_hanging_signs.as_deref(),
+                    hot.wall_hanging_signs.as_deref(),
+                    hot.speleothems.as_deref(),
+                    hot.nether_portal_frame.as_deref(),
+                ];
+                let predicate =
+                    |state, tag: Option<&BlockSet>| tag.is_some_and(|set| b.in_set(state, set));
+                for ((name, member), handle) in bindings.into_iter().zip(handles) {
+                    let state = registry.default_state(member).unwrap();
+                    for tag in [handle, b.tag(name)] {
+                        assert_eq!(tag.is_some(), present, "{name}");
+                        assert_eq!(predicate(state, tag), present, "{name} member");
+                        assert!(!predicate(b.air(), tag), "{name} nonmember");
+                    }
+                }
+                assert!(predicate(stone, b.tag("test:arbitrary")));
+            }
+        }
     }
 
     /// A folder's sources are hashed once while they stay as they are; a

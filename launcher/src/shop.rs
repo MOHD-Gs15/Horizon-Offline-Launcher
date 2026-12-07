@@ -79,11 +79,17 @@ pub fn currencies(c: &Catalogue) -> Vec<String> {
 /// dollars (or the first one on offer).
 pub fn guess_currency(available: &[String], locale: Option<&str>) -> Option<String> {
     const EURO: &[&str] = &[
-        "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV",
-        "MT", "NL", "PT", "SI", "SK", "AD", "MC", "SM", "VA", "ME", "XK",
+        "AT", "BE", "BG", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU",
+        "LV", "MT", "NL", "PT", "SI", "SK", "AD", "MC", "SM", "VA", "ME", "XK",
     ];
+    // The region is the first two-letter part after the language: Windows names some locales
+    // with their script first (`sr-Latn-ME` is Montenegro).
     let region = locale
-        .and_then(|l| l.split(['-', '_', '.']).nth(1))
+        .and_then(|l| {
+            l.split(['-', '_', '.'])
+                .skip(1)
+                .find(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+        })
         .map(str::to_ascii_uppercase)
         .unwrap_or_default();
     let wanted = match region.as_str() {
@@ -105,6 +111,15 @@ pub fn set_share(set: u32, unowned: u32, full: u32) -> u32 {
     }
     let (set, unowned, full) = (u64::from(set), u64::from(unowned), u64::from(full));
     ((set * unowned + full / 2) / full) as u32
+}
+
+/// Whether the account owns all of `id`: an item it has, or a set whose every item it has. What
+/// it owns shows "Owned" and nothing to buy.
+pub fn owns(id: &str, c: &Catalogue, owned: &HashSet<String>) -> bool {
+    match c.sets.iter().find(|s| s.id == id) {
+        Some(set) => set.items.iter().all(|i| owned.contains(i)),
+        None => owned.contains(id),
+    }
 }
 
 /// What a set costs an account that owns `owned` of its items, and how many those are.
