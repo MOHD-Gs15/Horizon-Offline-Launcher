@@ -8,12 +8,7 @@ use std::process::{Command, Output, Stdio};
 const NOT_PREPARED: &str = "is not prepared yet";
 const ASKED_FOR_ACCOUNT: &str = "Sign in with a Microsoft account";
 
-<<<<<<< HEAD:launcher/tests/offline_play.rs
 /// Fresh homes with one installed (not prepared) version and an offline name, no account.
-=======
-/// Fresh homes with one installed (not prepared) version and an offline name from an older
-/// launcher, as a player who played offline before the gate has.
->>>>>>> d6a032a7:launcher/tests/owner_gate.rs
 fn home(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "horizon-offline-play-{name}-{}",
@@ -57,15 +52,9 @@ fn the_cli_plays_without_an_account() {
     let out = launcher(&root, &["play"]).output().unwrap();
     let said = text(&out);
     assert!(!out.status.success(), "{said}");
-<<<<<<< HEAD:launcher/tests/offline_play.rs
     assert!(said.contains(NOT_PREPARED), "{said}");
     assert!(!said.contains(ASKED_FOR_ACCOUNT), "{said}");
     // No session for the game, and the offline name is still there.
-=======
-    assert!(said.contains(REFUSED), "{said}");
-    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
-    // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
->>>>>>> d6a032a7:launcher/tests/owner_gate.rs
     assert!(!root.join("game/sessions").exists());
     let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
     assert!(accounts.contains("Builder_1"), "{accounts}");
@@ -73,40 +62,7 @@ fn the_cli_plays_without_an_account() {
 }
 
 #[test]
-<<<<<<< HEAD:launcher/tests/offline_play.rs
 fn the_mcp_server_plays_without_an_account() {
-=======
-fn prepare_download_explains_the_sign_in_requirement() {
-    let root = home("prepare-download");
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
-        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
-    )
-    .unwrap();
-    let out = launcher(
-        &root,
-        &["prepare", "--download", "--version", "v2026.10.27.01"],
-    )
-    .current_dir(&root)
-    .env("HOME", &root)
-    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
-    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
-    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
-    .output()
-    .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(out.stdout.is_empty(), "{}", text(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
-    );
-    assert!(!root.join("launcher/minecraft").exists());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn the_mcp_server_refuses_to_play_without_an_owner() {
->>>>>>> d6a032a7:launcher/tests/owner_gate.rs
     let root = home("mcp");
     let mut child = launcher(&root, &["mcp"])
         .stdin(Stdio::piped())
