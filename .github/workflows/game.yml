@@ -124,9 +124,12 @@ jobs:
       - name: Build the client
         run: |
           target=(); [[ -n "${{ matrix.target }}" ]] && target=(--target "${{ matrix.target }}")
-          cargo build --release --locked -p horizon-client --bin horizon-client "${target[@]}"
+          # Upstream's layers split: the player-facing client is horizon-official
+          # ("the platform's game with Horizon's own in-game parts plugged in");
+          # the launcher and players know it as horizon-client (game-build.yml).
+          cargo build --release --locked -p horizon-official --bin horizon-official "${target[@]}"
           out=target/release; [[ -n "${{ matrix.target }}" ]] && out="target/${{ matrix.target }}/release"
-          echo "CLIENT=$out/${{ matrix.client }}" >> "$GITHUB_ENV"
+          echo "CLIENT=$out/horizon-official" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           name: upstream
