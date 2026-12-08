@@ -211,15 +211,19 @@ impl OnlineMode {
             prevent_proxy,
         })
     }
-    /// IntegratedServer.initServer (`setUsesAuthentication(true)`): a LAN or
-    /// friends world authenticates its guests when the host is signed in;
-    /// an offline name hosts in offline mode.
+    /// IntegratedServer.initServer (`setUsesAuthentication(true)`): upstream
+    /// authenticates a LAN or friends world's guests while its host carries a
+    /// Microsoft session; an offline name hosts in offline mode.
     pub fn lan() -> Option<Arc<Self>> {
-        crate::auth::current()?;
-        Self::generate(false)
-            .map_err(|e| log::warn!("LAN stays in offline mode: {e}"))
-            .ok()
-            .map(Arc::new)
+        // The Offline Launcher: a LAN world always hosts offline. Upstream's online
+        // LAN locks this fork's players out on both ends: the offline guest's client
+        // refuses with horizon.multiplayer.not_signed_in (it has no session to join
+        // the session service with), and one that sent a key anyway is kicked with
+        // multiplayer.disconnect.unverified_username — while this fork never hands
+        // the game a Microsoft session for an offline name. Guests keep their
+        // offline names and skins; the host's own player is unaffected (it connects
+        // through memory, not this login).
+        None
     }
 }
 
