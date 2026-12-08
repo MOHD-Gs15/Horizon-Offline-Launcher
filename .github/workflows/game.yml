@@ -63,7 +63,7 @@ jobs:
             echo "short=${GITHUB_SHA:0:7}"
             echo "upstream_name=Horizon's $UPSTREAM (dl.playhorizon.dev)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: upstream
           path: upstream/*
@@ -109,7 +109,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -130,7 +130,7 @@ jobs:
           cargo build --release --locked -p horizon-official --bin horizon-official "${target[@]}"
           out=target/release; [[ -n "${{ matrix.target }}" ]] && out="target/${{ matrix.target }}/release"
           echo "CLIENT=$out/horizon-official" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: upstream
           path: horizon-files
@@ -165,7 +165,7 @@ jobs:
                else ditto -c -k --norsrc --noextattr --noqtn --keepParent "$top" "../dist/${{ matrix.asset }}"; fi ;;
           esac
           ls -l ../dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: game-${{ matrix.name }}
           path: dist/*
@@ -176,10 +176,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: game-*
