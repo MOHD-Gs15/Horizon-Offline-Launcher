@@ -35,23 +35,33 @@ jobs:
       upstream_name: ${{ steps.pick.outputs.upstream_name }}
     steps:
       - id: pick
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          name=$(gh api "repos/horizon-rust/horizon/releases/tags/$UPSTREAM" --jq .name)
-          echo "Horizon's $UPSTREAM: $name"
-          # Every platform takes the files of this one Nightly, even if Horizon publishes the next
-          # while the clients build.
+          # Horizon moved to GitLab and its GitHub repository is gone; its Nightly
+          # files are served from its own signed distribution, dl.playhorizon.dev
+          # (docs/release-flow.md). The files come from there.
+          base="https://dl.playhorizon.dev/$UPSTREAM"
+          echo "Horizon's $UPSTREAM from $base"
           mkdir upstream
-          for asset in horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-macos-arm64.zip                        horizon-macos-x64.zip horizon-server-linux-x86_64.tar.gz; do
-            gh release download "$UPSTREAM" -R horizon-rust/horizon -D upstream -p "$asset"
+          curl -fsSL "$base/SHA256SUMS" -o upstream/SHA256SUMS
+          for asset in horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-macos-arm64.zip horizon-macos-x64.zip horizon-server-linux-x86_64.tar.gz; do
+            curl -fsSL "$base/$asset" -o "upstream/$asset"
           done
-          [[ "$(gh api "repos/horizon-rust/horizon/releases/tags/$UPSTREAM" --jq .name)" == "$name" ]]             || { echo "::error::Horizon's $UPSTREAM changed while downloading; run again"; exit 1; }
+          # One publish, not two: the list read again pins the same bytes, even if
+          # Horizon publishes the next Nightly while the clients build.
+          curl -fsSL "$base/SHA256SUMS" -o upstream/SHA256SUMS.again
+          cmp upstream/SHA256SUMS upstream/SHA256SUMS.again
+          rm upstream/SHA256SUMS.again
+          # Every file is the one $UPSTREAM's own list pins (the launcher verifies the
+          # signatures on install; here the pins only tie these files together).
+          (cd upstream && sha256sum -c --ignore-missing --quiet SHA256SUMS) || {
+            echo "::error::a downloaded file does not match $UPSTREAM's SHA256SUMS"
+            exit 1
+          }
           {
             echo "date=$(date -u +%F)"
             echo "short=${GITHUB_SHA:0:7}"
-            echo "upstream_name=$name"
+            echo "upstream_name=Horizon's $UPSTREAM (dl.playhorizon.dev)"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
